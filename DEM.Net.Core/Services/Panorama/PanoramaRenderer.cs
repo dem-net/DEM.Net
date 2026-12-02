@@ -1,0 +1,460 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DEM.Net.Core.Panorama;
+
+/// <summary>Terrain at a point: elevation, hillshade and slope.</summary>
+public struct TerrainSample
+{
+    public float Elevation;
+    /// <summary>Lambert lighting from the sun, 0 (facing away) to 1 (facing the sun).</summary>
+    public float Shade;
+    /// <summary>Slope, degrees.</summary>
+    public float Slope;
+}
+
+/// <summary>
+/// Terrain lookup. Points are in normalized Web Mercator world coordinates: u = 0 at 180°W, 1 at 180°E; v = 0 at
+/// the north edge of the Mercator square, 1 at its south edge.
+/// </summary>
+public interface IPanoramaTerrain
+{
+    bool TrySample(double u, double v, int zoom, out TerrainSample sample);
+}
+
+/// <summary>Imagery colour lookup, same coordinates as <see cref="IPanoramaTerrain"/>.</summary>
+public interface IPanoramaImagery
+{
+    bool TrySample(double u, double v, int zoom, out byte r, out byte g, out byte b);
+}
+
+/// <summary>
+/// Floating horizon renderer. Each image column is one azimuth: the ray is marched outward and a sample is drawn
+/// when it rises above everything nearer, filling the rows between the previous horizon and its own elevation
+/// angle. A depth buffer (distance per pixel) gives the ridge lines and the summit visibility tests.
+/// </summary>
+public sealed class PanoramaRenderer
+{
+    // Colours
+    private static readonly Rgb SkyHorizon = new(216, 228, 240);
+    private static readonly Rgb SkyZenith = new(104, 152, 210);
+    private static readonly Rgb Haze = new(198, 211, 226);
+    private static readonly Rgb Water = new(70, 104, 134);
+
+    /// <summary>Distance at which haze covers 63 % of the terrain colour, meters.</summary>
+    private const double HazeDistance = 55000;
+    private const double MaxHaze = 0.88;
+
+    private readonly PanoramaRequest _request;
+    private readonly PanoramaLod _lod;
+    private readonly IPanoramaTerrain _terrain;
+    private readonly IPanoramaImagery? _imagery;
+    private readonly float _eye;
+
+    private readonly int _width;
+    private readonly double _degPerPx;
+    private readonly double _azimuthStart;
+    private readonly double _sinLat0, _cosLat0, _lon0;
+    private readonly double[] _sinD, _cosD, _drop;
+    private readonly double[] _sinAz, _cosAz;
+
+    public PanoramaRenderer(PanoramaRequest request, PanoramaLod lod, IPanoramaTerrain terrain, IPanoramaImagery? imagery, float eyeElevation)
+    {
+        _request = request;
+        _lod = lod;
+        _terrain = terrain;
+        _imagery = imagery;
+        _eye = eyeElevation;
+
+        _width = request.RenderWidth;
+        _degPerPx = lod.DegreesPerPixel;
+        _azimuthStart = request.Azimuth - request.Fov / 2d;
+
+        double lat0 = request.Latitude * PanoramaGeometry.DegToRad;
+        _sinLat0 = Math.Sin(lat0);
+        _cosLat0 = Math.Cos(lat0);
+        _lon0 = request.Longitude * PanoramaGeometry.DegToRad;
+
+        var d = lod.Distances;
+        _sinD = new double[d.Length];
+        _cosD = new double[d.Length];
+        _drop = new double[d.Length];
+        for (int i = 0; i < d.Length; i++)
+        {
+            double δ = d[i] / PanoramaGeometry.EarthRadius;
+            _sinD[i] = Math.Sin(δ);
+            _cosD[i] = Math.Cos(δ);
+            _drop[i] = PanoramaGeometry.CurvatureDrop(d[i], request.Refraction);
+        }
+
+        _sinAz = new double[_width];
+        _cosAz = new double[_width];
+        for (int x = 0; x < _width; x++)
+        {
+            double θ = (_azimuthStart + (x + 0.5) * _degPerPx) * PanoramaGeometry.DegToRad;
+            _sinAz[x] = Math.Sin(θ);
+            _cosAz[x] = Math.Cos(θ);
+        }
+    }
+
+    public sealed class Output
+    {
+        public PanoramaProjection Projection { get; init; } = null!;
+        /// <summary>RGB, row major.</summary>
+        public byte[] Pixels { get; init; } = null!;
+        /// <summary>Distance per pixel, meters; +∞ for the sky.</summary>
+        public float[] Depth { get; init; } = null!;
+        public float[] SkylineAngles { get; init; } = null!;
+        public float[] SkylineDistances { get; init; } = null!;
+    }
+
+    /// <summary>Normalized Web Mercator coordinates of the point at distance index <paramref name="i"/> on column <paramref name="x"/>.</summary>
+    private void PointAt(int x, int i, out double u, out double v)
+    {
+        double sinLat = _sinLat0 * _cosD[i] + _cosLat0 * _sinD[i] * _cosAz[x];
+        double lon = _lon0 + Math.Atan2(_sinAz[x] * _sinD[i] * _cosLat0, _cosD[i] - _sinLat0 * sinLat);
+        sinLat = Math.Clamp(sinLat, -0.9999999, 0.9999999);
+        u = (lon + Math.PI) / (2 * Math.PI);
+        u -= Math.Floor(u);
+        v = 0.5 - Math.Log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI);
+    }
+
+    public static (double u, double v) ToWorld(double lat, double lon)
+    {
+        double sinLat = Math.Clamp(Math.Sin(lat * PanoramaGeometry.DegToRad), -0.9999999, 0.9999999);
+        double u = (lon + 180d) / 360d;
+        u -= Math.Floor(u);
+        return (u, 0.5 - Math.Log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI));
+    }
+
+    public Output Render(CancellationToken cancellationToken = default)
+    {
+        var (angleTop, height) = VerticalRange(cancellationToken);
+        var projection = new PanoramaProjection
+        {
+            AzimuthStart = _azimuthStart,
+            DegreesPerPixel = _degPerPx,
+            AngleTop = angleTop,
+            Width = _width,
+            Height = height,
+        };
+
+        // tan of each row's elevation angle (pixel centres), compared with the samples' (h - drop - eye) / d
+        var rowTan = new double[height];
+        for (int y = 0; y < height; y++)
+            rowTan[y] = Math.Tan(projection.AngleAt(y + 0.5) * PanoramaGeometry.DegToRad);
+
+        var pixels = new byte[_width * height * 3];
+        var depth = new float[_width * height];
+        Array.Fill(depth, float.PositiveInfinity);
+        var skyAngles = new float[_width];
+        var skyDistances = new float[_width];
+
+        var parallel = new ParallelOptions { CancellationToken = cancellationToken };
+        Parallel.For(0, _width, parallel, x => RenderColumn(x, height, rowTan, pixels, depth, skyAngles, skyDistances));
+
+        cancellationToken.ThrowIfCancellationRequested();
+        PaintSky(projection, pixels, depth);
+        DrawRidgeLines(height, pixels, depth);
+
+        return new Output { Projection = projection, Pixels = pixels, Depth = depth, SkylineAngles = skyAngles, SkylineDistances = skyDistances };
+    }
+
+    private void RenderColumn(int x, int height, double[] rowTan, byte[] pixels, float[] depth, float[] skyAngles, float[] skyDistances)
+    {
+        var distances = _lod.Distances;
+        int y = height - 1;
+        double maxT = double.NegativeInfinity;
+        double skyD = double.NaN;
+
+        bool hasPrev = false;
+        double prevT = 0, prevD = 0;
+        Rgb prevColor = default;
+        // the previous sample's colour is only computed when it is needed (it may stay hidden)
+        bool prevColorKnown = false;
+        double prevU = 0, prevV = 0;
+        TerrainSample prevSample = default;
+        int prevIndex = 0;
+
+        for (int i = 0; i < distances.Length; i++)
+        {
+            PointAt(x, i, out double u, out double v);
+            if (!_terrain.TrySample(u, v, _lod.TerrainZooms[i], out var s))
+                continue;
+
+            double d = distances[i];
+            double h = Math.Max(0, s.Elevation);
+            double t = (h - _drop[i] - _eye) / d;
+
+            if (t > maxT)
+            {
+                if (y >= 0 && rowTan[y] <= t)
+                {
+                    Rgb color = Colorize(s, u, v, d, i);
+                    if (hasPrev && !prevColorKnown)
+                    {
+                        prevColor = Colorize(prevSample, prevU, prevV, prevD, prevIndex);
+                        prevColorKnown = true;
+                    }
+
+                    while (y >= 0 && rowTan[y] <= t)
+                    {
+                        double f = hasPrev && t > prevT ? Math.Clamp((rowTan[y] - prevT) / (t - prevT), 0, 1) : 1;
+                        int p = y * _width + x;
+                        Rgb c = hasPrev ? Rgb.Lerp(prevColor, color, f) : color;
+                        pixels[p * 3] = c.R;
+                        pixels[p * 3 + 1] = c.G;
+                        pixels[p * 3 + 2] = c.B;
+                        depth[p] = (float)(hasPrev ? prevD + (d - prevD) * f : d);
+                        y--;
+                    }
+
+                    prevColor = color;
+                    prevColorKnown = true;
+                }
+                else prevColorKnown = false;
+
+                maxT = t;
+                skyD = d;
+            }
+            else prevColorKnown = false;
+
+            hasPrev = true;
+            prevT = t;
+            prevD = d;
+            prevU = u;
+            prevV = v;
+            prevSample = s;
+            prevIndex = i;
+        }
+
+        skyAngles[x] = double.IsNegativeInfinity(maxT) ? float.NaN : (float)(Math.Atan(maxT) * PanoramaGeometry.RadToDeg);
+        skyDistances[x] = (float)skyD;
+    }
+
+    /// <summary>
+    /// Elevation angle of the image top and image height: a coarse pass over every 4th column finds the skyline,
+    /// the frame keeps some sky above it (room for labels) and some foreground below it.
+    /// </summary>
+    private (double angleTop, int height) VerticalRange(CancellationToken cancellationToken)
+    {
+        int stride = Math.Max(1, _width / 400);
+        var distances = _lod.Distances;
+        int columns = (_width + stride - 1) / stride;
+        var maxima = new double[columns];
+
+        Parallel.For(0, columns, new ParallelOptions { CancellationToken = cancellationToken }, c =>
+        {
+            int x = Math.Min(_width - 1, c * stride);
+            double maxT = double.NegativeInfinity;
+            for (int i = 0; i < distances.Length; i += 2)
+            {
+                PointAt(x, i, out double u, out double v);
+                if (!_terrain.TrySample(u, v, _lod.TerrainZooms[i], out var s)) continue;
+                double t = (Math.Max(0, s.Elevation) - _drop[i] - _eye) / distances[i];
+                if (t > maxT) maxT = t;
+            }
+            maxima[c] = maxT;
+        });
+
+        double maxSky = double.NegativeInfinity, minSky = double.PositiveInfinity;
+        foreach (var t in maxima)
+        {
+            if (double.IsNegativeInfinity(t)) continue;
+            double a = Math.Atan(t) * PanoramaGeometry.RadToDeg;
+            maxSky = Math.Max(maxSky, a);
+            minSky = Math.Min(minSky, a);
+        }
+        if (double.IsNegativeInfinity(maxSky))
+        {
+            maxSky = 0;
+            minSky = 0;
+        }
+
+        double range = maxSky - minSky;
+        // room for labels above the highest summit: about 160 px, at least half a degree
+        double top = maxSky + Math.Max(0.5, Math.Max(160 * _degPerPx, 0.15 * range));
+        double bottom = minSky - Math.Max(2, 0.6 * range);
+
+        double span = top - bottom;
+        double minSpan = Math.Min(_width * 0.18 * _degPerPx, 179);
+        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400) * _degPerPx, 170);
+        if (span < minSpan) bottom = top - minSpan;
+        if (span > maxSpan) bottom = top - maxSpan;
+        bottom = Math.Max(bottom, -89);
+        top = Math.Min(top, 89);
+
+        int height = Math.Max(1, (int)Math.Round((top - bottom) / _degPerPx));
+        return (top, height);
+    }
+
+    private Rgb Colorize(in TerrainSample s, double u, double v, double d, int i)
+    {
+        Rgb color;
+        if (s.Elevation <= 0.5f)
+        {
+            color = Water;
+        }
+        else if (_imagery != null && _lod.ImageryZooms != null && _imagery.TrySample(u, v, _lod.ImageryZooms[i], out byte r, out byte g, out byte b))
+        {
+            color = new Rgb(r, g, b).Scale(0.6 + 0.5 * s.Shade); // flat ground (shade 0.64) keeps ~92 % of the imagery
+        }
+        else
+        {
+            color = Palette(s.Elevation, s.Slope).Scale(0.32 + 0.85 * s.Shade);
+        }
+
+        double haze = MaxHaze * (1 - Math.Exp(-d / HazeDistance));
+        return Rgb.Lerp(color, Haze, haze);
+    }
+
+    /// <summary>Shaded relief colours: vegetation, alpine meadows, rock on steep slopes and high up, snow.</summary>
+    internal static Rgb Palette(float elevation, float slope)
+    {
+        var low = new Rgb(96, 120, 70);
+        var alpine = new Rgb(132, 136, 94);
+        var rock = new Rgb(142, 134, 124);
+        var snow = new Rgb(238, 241, 245);
+
+        Rgb c = elevation < 1500 ? low
+            : elevation < 2300 ? Rgb.Lerp(low, alpine, (elevation - 1500) / 800d)
+            : Rgb.Lerp(alpine, rock, Math.Min(1, (elevation - 2300) / 500d));
+
+        // steep slopes are bare rock
+        c = Rgb.Lerp(c, rock, Math.Clamp((slope - 32) / 15d, 0, 1));
+
+        // snow on gentle slopes above about 3000 m
+        double snowAmount = Math.Clamp((elevation - 2800) / 400d, 0, 1) * Math.Clamp((48 - slope) / 15d, 0, 1);
+        return Rgb.Lerp(c, snow, snowAmount);
+    }
+
+    private static void PaintSky(PanoramaProjection projection, byte[] pixels, float[] depth)
+    {
+        int width = projection.Width;
+        for (int y = 0; y < projection.Height; y++)
+        {
+            double angle = projection.AngleAt(y + 0.5);
+            double f = Math.Clamp(angle / 30d, 0, 1);
+            Rgb sky = Rgb.Lerp(SkyHorizon, SkyZenith, Math.Sqrt(f));
+            int row = y * width;
+            for (int x = 0; x < width; x++)
+            {
+                int p = row + x;
+                if (!float.IsPositiveInfinity(depth[p])) continue;
+                pixels[p * 3] = sky.R;
+                pixels[p * 3 + 1] = sky.G;
+                pixels[p * 3 + 2] = sky.B;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Darkens the top edge of every surface that hides farther terrain (or the sky): the skyline and the ridges in
+    /// front of other ridges, fading with the distance like the terrain.
+    /// </summary>
+    private void DrawRidgeLines(int height, byte[] pixels, float[] depth)
+    {
+        Parallel.For(1, height, y =>
+        {
+            for (int x = 0; x < _width; x++)
+            {
+                int p = y * _width + x;
+                float d = depth[p];
+                if (float.IsPositiveInfinity(d)) continue;
+                if (!IsFarther(depth[p - _width], d)
+                    && !(x > 0 && IsFarther(depth[p - _width - 1], d))
+                    && !(x < _width - 1 && IsFarther(depth[p - _width + 1], d)))
+                    continue;
+
+                double strength = 0.5 * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
+                for (int k = 0; k < 3; k++)
+                    pixels[p * 3 + k] = (byte)(pixels[p * 3 + k] * (1 - strength));
+            }
+        });
+    }
+
+    private static bool IsFarther(float above, float d) => above > d * 1.12f + 150f;
+
+    /// <summary>
+    /// Places the summits inside the frame and tests their visibility against the depth buffer: a summit is visible
+    /// when the terrain drawn at (or just below) its position is the summit itself, not nearer terrain.
+    /// </summary>
+    public List<PanoramaPeak> PlacePeaks(IEnumerable<PeakCandidate> candidates, Output output)
+    {
+        var projection = output.Projection;
+        double maxDistance = _request.MaxDistanceKm * 1000d;
+        var peaks = new List<PanoramaPeak>();
+
+        foreach (var c in candidates)
+        {
+            double distance = PanoramaGeometry.Distance(_request.Latitude, _request.Longitude, c.Latitude, c.Longitude);
+            if (distance < 100 || distance > maxDistance) continue;
+
+            double azimuth = PanoramaGeometry.Bearing(_request.Latitude, _request.Longitude, c.Latitude, c.Longitude);
+            double x = projection.XOf(azimuth);
+            if (double.IsNaN(x) || x < 0 || x >= projection.Width) continue;
+
+            // the rendered terrain decides where the summit appears; the peak data only gives the displayed elevation
+            var (u, v) = ToWorld(c.Latitude, c.Longitude);
+            float? terrainElevation = _terrain.TrySample(u, v, _lod.TerrainZoomAt(distance), out var s) ? s.Elevation : null;
+            float? placed = terrainElevation ?? c.Elevation;
+            if (placed == null) continue;
+
+            double angle = PanoramaGeometry.ElevationAngle(placed.Value, _eye, distance, _request.Refraction);
+            double y = projection.YOf(angle);
+            if (y < 0 || y >= projection.Height) continue;
+
+            peaks.Add(new PanoramaPeak
+            {
+                Name = c.Name,
+                Latitude = c.Latitude,
+                Longitude = c.Longitude,
+                Elevation = c.Elevation ?? terrainElevation!.Value,
+                Distance = distance,
+                Azimuth = azimuth,
+                ElevationAngle = angle,
+                X = x,
+                Y = y,
+                Visible = IsVisible(output, x, y, distance),
+            });
+        }
+        return peaks;
+    }
+
+    /// <summary>
+    /// Line of sight from the depth buffer: the summit is hidden when terrain nearer than itself is drawn above it
+    /// (more than a pixel higher), in its column and both neighbours. Terrain right below the summit is its own
+    /// slope, whatever its distance.
+    /// </summary>
+    internal static bool IsVisible(Output output, double x, double y, double distance)
+    {
+        var projection = output.Projection;
+        double nearer = distance - Math.Max(150, 0.02 * distance);
+        int cx = (int)Math.Floor(x);
+        int lastRow = Math.Min(projection.Height - 1, (int)Math.Floor(y - 1));
+        for (int xi = cx - 1; xi <= cx + 1; xi++)
+        {
+            int column = ((xi % projection.Width) + projection.Width) % projection.Width; // 360° views wrap
+            bool blocked = false;
+            for (int yi = 0; yi <= lastRow && !blocked; yi++)
+                blocked = output.Depth[yi * projection.Width + column] < nearer;
+            if (!blocked) return true;
+        }
+        return false;
+    }
+
+    internal readonly record struct Rgb(byte R, byte G, byte B)
+    {
+        public static Rgb Lerp(Rgb a, Rgb b, double t) => new(
+            (byte)Math.Clamp(a.R + (b.R - a.R) * t + 0.5, 0, 255),
+            (byte)Math.Clamp(a.G + (b.G - a.G) * t + 0.5, 0, 255),
+            (byte)Math.Clamp(a.B + (b.B - a.B) * t + 0.5, 0, 255));
+
+        public Rgb Scale(double f) => new(
+            (byte)Math.Clamp(R * f + 0.5, 0, 255),
+            (byte)Math.Clamp(G * f + 0.5, 0, 255),
+            (byte)Math.Clamp(B * f + 0.5, 0, 255));
+    }
+}

@@ -4,6 +4,7 @@ using System.Text;
 using DEM.Net.Core.Datasets;
 using DEM.Net.Core.EarthData;
 using DEM.Net.Core.Imagery;
+using DEM.Net.Core.Panorama;
 using DEM.Net.Core.Services.Imagery;
 using DEM.Net.Core.Stac;
 using DEM.Net.Core.TileIndex;
@@ -54,7 +55,8 @@ public static class ServiceCollectionExtension
                 .AddTransient<MeshService>()
                 .AddTransient<AdornmentsService>()
                 .AddTransient<ImageryCache>()
-                .AddSingleton<ImageryService>();
+                .AddSingleton<ImageryService>()
+                .AddSingleton<PanoramaService>();
 
         services.AddLazyCache();
         return services;
