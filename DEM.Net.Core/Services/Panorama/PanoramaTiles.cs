@@ -83,6 +83,16 @@ public sealed class TerrainTileSet(IReadOnlyDictionary<TileKey, TerrainTile> til
 
     public bool TrySample(double u, double v, int zoom, out TerrainSample sample)
     {
+        object? hint = null;
+        return TrySample(u, v, zoom, ref hint, out sample);
+    }
+
+    /// <summary>
+    /// Consecutive samples of a ray are mostly in the same tile: <paramref name="hint"/> keeps the last one, so the
+    /// dictionary is skipped. One hint per ray (the set is shared between threads).
+    /// </summary>
+    public bool TrySample(double u, double v, int zoom, ref object? hint, out TerrainSample sample)
+    {
         sample = default;
         long world = 1L << zoom;
         const int size = PanoramaLod.TerrainTileSize;
@@ -91,7 +101,13 @@ public sealed class TerrainTileSet(IReadOnlyDictionary<TileKey, TerrainTile> til
         double fx = px - ix, fy = py - iy;
 
         long tx = Math.Clamp(ix >= 0 ? ix / size : -1, 0, world - 1), ty = Math.Clamp(iy >= 0 ? iy / size : -1, 0, world - 1);
-        if (!tiles.TryGetValue(new TileKey(zoom, (int)tx, (int)ty), out var tile))
+        var key = new TileKey(zoom, (int)tx, (int)ty);
+        TerrainTile? tile;
+        if (hint is TerrainTile last && last.Key == key)
+            tile = last;
+        else if (tiles.TryGetValue(key, out tile))
+            hint = tile;
+        else
             return false;
 
         int lx = (int)(ix - tx * size), ly = (int)(iy - ty * size);

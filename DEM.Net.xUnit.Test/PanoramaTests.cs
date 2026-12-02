@@ -178,6 +178,53 @@ public class PanoramaTests
         Assert.Equal(2500, peak.Elevation, 0); // no peak data elevation: the terrain's
     }
 
+    [Fact(DisplayName = "Vector atan matches Math.Atan")]
+    public void VectorAtan()
+    {
+        var rng = new Random(7);
+        int lanes = System.Numerics.Vector<double>.Count;
+        double worst = 0;
+        for (int k = 0; k < 20000; k++)
+        {
+            var x = new double[lanes];
+            for (int j = 0; j < lanes; j++)
+                x[j] = (k % 4) switch { 0 => rng.NextDouble() * 0.7, 1 => rng.NextDouble() * 3, 2 => rng.NextDouble() * 1e4, _ => 1e-12 * rng.NextDouble() } * (rng.Next(2) == 0 ? -1 : 1);
+            var r = PanoramaVectorMath.Atan(new System.Numerics.Vector<double>(x));
+            for (int j = 0; j < lanes; j++)
+                worst = Math.Max(worst, Math.Abs(r[j] - Math.Atan(x[j])));
+        }
+        Assert.True(worst < 1e-15, $"max error {worst}");
+        Assert.Equal(Math.PI / 4, PanoramaVectorMath.Atan(System.Numerics.Vector<double>.One)[0], 15);
+    }
+
+    [Theory(DisplayName = "Column points match the scalar geometry")]
+    [InlineData(45.9339, 6.8378, 140, 100, 100)]
+    [InlineData(-33.9, 179.9, 90, 360, 200)] // crosses the antimeridian: u wraps
+    [InlineData(84, -20, 0, 360, 200)]
+    [InlineData(-84, 100, 200, 30, 5)]
+    public void ColumnPoints(double lat, double lon, double azimuth, double fov, double km)
+    {
+        var request = new PanoramaRequest { Latitude = lat, Longitude = lon, Azimuth = azimuth, Fov = fov, MaxDistanceKm = km, Width = 800 };
+        var lod = new PanoramaLod(request);
+        var renderer = new PanoramaRenderer(request, lod, new ConeTerrain(), null, 0);
+        int n = lod.Distances.Length;
+        var us = new double[n];
+        var vs = new double[n];
+        double worst = 0;
+        for (int x = 0; x < request.RenderWidth; x += 7)
+        {
+            renderer.ColumnPoints(x, us, vs);
+            for (int i = 0; i < n; i++)
+            {
+                renderer.PointAt(x, i, out double u, out double v);
+                double du = Math.Abs(us[i] - u);
+                worst = Math.Max(worst, Math.Max(Math.Min(du, 1 - du), Math.Abs(vs[i] - v)));
+            }
+        }
+        // 1e-12 of the world is 1/400 of a pixel at zoom 13 (512 px tiles)
+        Assert.True(worst < 1e-12, $"max difference {worst}");
+    }
+
     [Fact(DisplayName = "Request validation")]
     public void Validation()
     {

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,6 +24,12 @@ public struct TerrainSample
 public interface IPanoramaTerrain
 {
     bool TrySample(double u, double v, int zoom, out TerrainSample sample);
+
+    /// <summary>
+    /// Same, for successive points of one ray: <paramref name="hint"/> starts null and the implementation may keep
+    /// whatever speeds up the next lookup in it (the last tile).
+    /// </summary>
+    bool TrySample(double u, double v, int zoom, ref object? hint, out TerrainSample sample) => TrySample(u, v, zoom, out sample);
 }
 
 /// <summary>Imagery colour lookup, same coordinates as <see cref="IPanoramaTerrain"/>.</summary>
@@ -111,7 +119,7 @@ public sealed class PanoramaRenderer
     }
 
     /// <summary>Normalized Web Mercator coordinates of the point at distance index <paramref name="i"/> on column <paramref name="x"/>.</summary>
-    private void PointAt(int x, int i, out double u, out double v)
+    internal void PointAt(int x, int i, out double u, out double v)
     {
         double sinLat = _sinLat0 * _cosD[i] + _cosLat0 * _sinD[i] * _cosAz[x];
         double lon = _lon0 + Math.Atan2(_sinAz[x] * _sinD[i] * _cosLat0, _cosD[i] - _sinLat0 * sinLat);
@@ -119,6 +127,48 @@ public sealed class PanoramaRenderer
         u = (lon + Math.PI) / (2 * Math.PI);
         u -= Math.Floor(u);
         v = 0.5 - Math.Log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI);
+    }
+
+    /// <summary>
+    /// <see cref="PointAt"/> for every distance of column <paramref name="x"/>, <see cref="Vector{T}.Count"/> points at a
+    /// time. The rays never reach a pole (latitude ≤ 84°, distance ≤ 200 km), so the denominator of the longitude's
+    /// atan2 stays positive and atan(y / x) gives the same angle.
+    /// </summary>
+    internal void ColumnPoints(int x, Span<double> us, Span<double> vs)
+    {
+        int n = _sinD.Length;
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && n >= Vector<double>.Count)
+        {
+            var sinD = MemoryMarshal.Cast<double, Vector<double>>(_sinD.AsSpan());
+            var cosD = MemoryMarshal.Cast<double, Vector<double>>(_cosD.AsSpan());
+            var uOut = MemoryMarshal.Cast<double, Vector<double>>(us);
+            var vOut = MemoryMarshal.Cast<double, Vector<double>>(vs);
+
+            var sinLat0 = new Vector<double>(_sinLat0);
+            var b = new Vector<double>(_cosLat0 * _cosAz[x]);
+            var c = new Vector<double>(_sinAz[x] * _cosLat0);
+            var lon0 = new Vector<double>(_lon0 + Math.PI);
+            var invTwoPi = new Vector<double>(1 / (2 * Math.PI));
+            var invFourPi = new Vector<double>(1 / (4 * Math.PI));
+            var half = new Vector<double>(0.5);
+            var one = Vector<double>.One;
+            var lo = new Vector<double>(-0.9999999);
+            var hi = new Vector<double>(0.9999999);
+
+            for (int k = 0; k < sinD.Length; k++)
+            {
+                var sinLat = sinLat0 * cosD[k] + b * sinD[k];
+                var lon = lon0 + PanoramaVectorMath.Atan(c * sinD[k] / (cosD[k] - sinLat0 * sinLat));
+                sinLat = Vector.Min(hi, Vector.Max(lo, sinLat));
+                var u = lon * invTwoPi;
+                uOut[k] = u - Vector.Floor(u);
+                vOut[k] = half - Vector.Log((one + sinLat) / (one - sinLat)) * invFourPi;
+            }
+            i = sinD.Length * Vector<double>.Count;
+        }
+        for (; i < n; i++)
+            PointAt(x, i, out us[i], out vs[i]);
     }
 
     public static (double u, double v) ToWorld(double lat, double lon)
@@ -153,7 +203,12 @@ public sealed class PanoramaRenderer
         var skyDistances = new float[_width];
 
         var parallel = new ParallelOptions { CancellationToken = cancellationToken };
-        Parallel.For(0, _width, parallel, x => RenderColumn(x, height, rowTan, pixels, depth, skyAngles, skyDistances));
+        int n = _lod.Distances.Length;
+        Parallel.For(0, _width, parallel, () => new double[2 * n], (x, _, buffer) =>
+        {
+            RenderColumn(x, height, rowTan, pixels, depth, skyAngles, skyDistances, buffer.AsSpan(0, n), buffer.AsSpan(n));
+            return buffer;
+        }, _ => { });
 
         cancellationToken.ThrowIfCancellationRequested();
         PaintSky(projection, pixels, depth);
@@ -162,8 +217,11 @@ public sealed class PanoramaRenderer
         return new Output { Projection = projection, Pixels = pixels, Depth = depth, SkylineAngles = skyAngles, SkylineDistances = skyDistances };
     }
 
-    private void RenderColumn(int x, int height, double[] rowTan, byte[] pixels, float[] depth, float[] skyAngles, float[] skyDistances)
+    private void RenderColumn(int x, int height, double[] rowTan, byte[] pixels, float[] depth, float[] skyAngles, float[] skyDistances,
+        Span<double> us, Span<double> vs)
     {
+        ColumnPoints(x, us, vs);
+        object? hint = null;
         var distances = _lod.Distances;
         int y = height - 1;
         double maxT = double.NegativeInfinity;
@@ -180,8 +238,8 @@ public sealed class PanoramaRenderer
 
         for (int i = 0; i < distances.Length; i++)
         {
-            PointAt(x, i, out double u, out double v);
-            if (!_terrain.TrySample(u, v, _lod.TerrainZooms[i], out var s))
+            double u = us[i], v = vs[i];
+            if (!_terrain.TrySample(u, v, _lod.TerrainZooms[i], ref hint, out var s))
                 continue;
 
             double d = distances[i];
@@ -245,19 +303,24 @@ public sealed class PanoramaRenderer
         int columns = (_width + stride - 1) / stride;
         var maxima = new double[columns];
 
-        Parallel.For(0, columns, new ParallelOptions { CancellationToken = cancellationToken }, c =>
+        int n = distances.Length;
+        Parallel.For(0, columns, new ParallelOptions { CancellationToken = cancellationToken }, () => new double[2 * n], (c, _, buffer) =>
         {
             int x = Math.Min(_width - 1, c * stride);
+            var us = buffer.AsSpan(0, n);
+            var vs = buffer.AsSpan(n);
+            ColumnPoints(x, us, vs);
+            object? hint = null;
             double maxT = double.NegativeInfinity;
-            for (int i = 0; i < distances.Length; i += 2)
+            for (int i = 0; i < n; i += 2)
             {
-                PointAt(x, i, out double u, out double v);
-                if (!_terrain.TrySample(u, v, _lod.TerrainZooms[i], out var s)) continue;
+                if (!_terrain.TrySample(us[i], vs[i], _lod.TerrainZooms[i], ref hint, out var s)) continue;
                 double t = (Math.Max(0, s.Elevation) - _drop[i] - _eye) / distances[i];
                 if (t > maxT) maxT = t;
             }
             maxima[c] = maxT;
-        });
+            return buffer;
+        }, _ => { });
 
         double maxSky = double.NegativeInfinity, minSky = double.PositiveInfinity;
         foreach (var t in maxima)
