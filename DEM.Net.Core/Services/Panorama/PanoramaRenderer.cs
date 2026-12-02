@@ -469,6 +469,15 @@ public sealed class PanoramaRenderer
             double y = projection.YOf(angle);
             if (y < 0 || y >= projection.Height) continue;
 
+            bool visible = IsVisible(output, x, y, distance, out double occluder);
+            if (!visible && HiddenByOwnSlope(azimuth, distance, placed.Value, occluder))
+            {
+                // the mountain is in sight, its top just hides the summit point: label the top that is seen
+                visible = true;
+                y = TopOfMountain(output, x, y, distance);
+                angle = projection.AngleAt(y);
+            }
+
             peaks.Add(new PanoramaPeak
             {
                 Name = c.Name,
@@ -482,7 +491,7 @@ public sealed class PanoramaRenderer
                 ElevationAngle = angle,
                 X = x,
                 Y = y,
-                Visible = IsVisible(output, x, y, distance),
+                Visible = visible,
             });
         }
         return peaks;
@@ -493,21 +502,68 @@ public sealed class PanoramaRenderer
     /// (more than a pixel higher), in its column and both neighbours. Terrain right below the summit is its own
     /// slope, whatever its distance.
     /// </summary>
-    internal static bool IsVisible(Output output, double x, double y, double distance)
+    internal static bool IsVisible(Output output, double x, double y, double distance) => IsVisible(output, x, y, distance, out _);
+
+    /// <param name="occluder">When hidden: the distance of the nearest terrain hiding the summit, in the column where
+    /// that terrain is the farthest.</param>
+    internal static bool IsVisible(Output output, double x, double y, double distance, out double occluder)
     {
         var projection = output.Projection;
         double nearer = distance - Math.Max(150, 0.02 * distance);
         int cx = (int)Math.Floor(x);
         int lastRow = Math.Min(projection.Height - 1, (int)Math.Floor(y - 1));
+        occluder = 0;
         for (int xi = cx - 1; xi <= cx + 1; xi++)
         {
             int column = ((xi % projection.Width) + projection.Width) % projection.Width; // 360° views wrap
-            bool blocked = false;
-            for (int yi = 0; yi <= lastRow && !blocked; yi++)
-                blocked = output.Depth[yi * projection.Width + column] < nearer;
-            if (!blocked) return true;
+            double nearest = double.PositiveInfinity;
+            for (int yi = 0; yi <= lastRow; yi++)
+                nearest = Math.Min(nearest, output.Depth[yi * projection.Width + column]);
+            if (nearest >= nearer) return true;
+            occluder = Math.Max(occluder, nearest);
         }
         return false;
+    }
+
+    /// <summary>The deepest col allowed between a summit and the terrain hiding it, for that terrain to be its own slope, meters.</summary>
+    internal const double MaxColDepth = 100;
+
+    /// <summary>
+    /// A summit hidden only by its own slope: from a mountain's foot, its convex face or a shoulder a few hundred
+    /// meters nearer often rises above the summit point (DEMs also flatten summits). The summit counts as seen when
+    /// the terrain along the line of sight, from the nearest hiding terrain to the summit, has no col deeper than
+    /// <see cref="MaxColDepth"/>: no other mountain stands in front.
+    /// </summary>
+    private bool HiddenByOwnSlope(double azimuth, double distance, double elevation, double occluder)
+    {
+        if (occluder <= 0 || distance - occluder > Math.Max(1000, 0.1 * distance)) return false;
+        int zoom = _lod.TerrainZoomAt(occluder);
+        double step = Math.Max(10, PanoramaGeometry.GroundPixelSize(zoom, PanoramaLod.TerrainTileSize, _request.Latitude));
+        // a col: terrain lower than both a top before it and the summit after it
+        double highest = double.NegativeInfinity;
+        for (double d = occluder; d < distance; d += step)
+        {
+            var (lat, lon) = PanoramaGeometry.Destination(_request.Latitude, _request.Longitude, azimuth, d);
+            var (u, v) = ToWorld(lat, lon);
+            if (!_terrain.TrySample(u, v, zoom, out var s)) return false;
+            highest = Math.Max(highest, s.Elevation);
+            if (Math.Min(highest, elevation) - s.Elevation > MaxColDepth) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The top of the mountain drawn over a hidden summit: going up its column from the summit point, the last row
+    /// that is still the mountain (not the sky, nor farther terrain).
+    /// </summary>
+    private static double TopOfMountain(Output output, double x, double y, double distance)
+    {
+        var projection = output.Projection;
+        int column = (((int)Math.Floor(x) % projection.Width) + projection.Width) % projection.Width;
+        double farthest = distance + Math.Max(150, 0.02 * distance);
+        int row = Math.Min(projection.Height - 1, (int)Math.Floor(y));
+        while (row > 0 && output.Depth[(row - 1) * projection.Width + column] <= farthest) row--;
+        return row;
     }
 
     internal readonly record struct Rgb(byte R, byte G, byte B)
