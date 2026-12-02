@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+
+namespace DEM.Net.Core.Panorama;
+
+/// <summary>
+/// A panorama as seen from a viewpoint: cylindrical projection centred on <see cref="Azimuth"/>, the same angular
+/// scale horizontally and vertically.
+/// </summary>
+public sealed class PanoramaRequest
+{
+    public const double MinFov = 10, MaxFov = 360;
+    public const double DistanceMinKm = 5, DistanceMaxKm = 200;
+    public const double MaxObserverHeight = 500;
+    public const int MinWidth = 400, MaxWidth = 4000;
+    /// <summary>Width of a draft render, whatever <see cref="Width"/> is.</summary>
+    public const int MaxDraftWidth = 1000;
+
+    public double Latitude { get; init; }
+    public double Longitude { get; init; }
+
+    /// <summary>Eye height above the ground, in meters.</summary>
+    public double ObserverHeight { get; init; } = 2;
+
+    /// <summary>Azimuth of the image centre, degrees clockwise from north.</summary>
+    public double Azimuth { get; init; }
+
+    /// <summary>Horizontal field of view, degrees.</summary>
+    public double Fov { get; init; } = 90;
+
+    public double MaxDistanceKm { get; init; } = 100;
+
+    /// <summary>Image width in pixels.</summary>
+    public int Width { get; init; } = 1600;
+
+    /// <summary>Faster, coarser render (smaller image, longer steps, coarser terrain), for interactive changes.</summary>
+    public bool Draft { get; init; }
+
+    /// <summary>Terrain colours from imagery tiles instead of the shaded relief palette.</summary>
+    public bool Textured => Imagery != null;
+
+    /// <summary>Imagery provider, null for the shaded relief.</summary>
+    public Imagery.ImageryProvider? Imagery { get; init; }
+
+    /// <summary>Imagery detail: 1 = coarse, 2 = medium, 3 = fine.</summary>
+    public int ImageryQuality { get; init; } = 2;
+
+    /// <summary>Atmospheric refraction coefficient (0.13: standard atmosphere).</summary>
+    public double Refraction { get; init; } = 0.13;
+
+    /// <summary>Returns an error message, or null when the request is valid.</summary>
+    public string? Validate()
+    {
+        if (!double.IsFinite(Latitude) || Math.Abs(Latitude) > 84) return "Latitude must be between -84 and 84.";
+        if (!double.IsFinite(Longitude) || Math.Abs(Longitude) > 180) return "Longitude must be between -180 and 180.";
+        if (!double.IsFinite(Azimuth)) return "Azimuth is invalid.";
+        if (!(Fov >= MinFov && Fov <= MaxFov)) return $"Field of view must be between {MinFov} and {MaxFov} degrees.";
+        if (!(MaxDistanceKm >= DistanceMinKm && MaxDistanceKm <= DistanceMaxKm)) return $"Distance must be between {DistanceMinKm} and {DistanceMaxKm} km.";
+        if (!(ObserverHeight >= 0 && ObserverHeight <= MaxObserverHeight)) return $"Observer height must be between 0 and {MaxObserverHeight} m.";
+        if (Width < MinWidth || Width > MaxWidth) return $"Width must be between {MinWidth} and {MaxWidth} pixels.";
+        if (ImageryQuality < 1 || ImageryQuality > 3) return "Imagery quality must be 1, 2 or 3.";
+        return null;
+    }
+
+    /// <summary>Width actually rendered.</summary>
+    public int RenderWidth => Draft ? Math.Min(Width, MaxDraftWidth) : Width;
+}
+
+/// <summary>A summit to place on the panorama.</summary>
+public readonly record struct PeakCandidate(string Name, double Latitude, double Longitude, float? Elevation);
+
+/// <summary>A summit inside the panorama frame.</summary>
+public sealed class PanoramaPeak
+{
+    public string Name { get; init; } = null!;
+    public double Latitude { get; init; }
+    public double Longitude { get; init; }
+
+    /// <summary>Elevation from the peak data, or from the terrain when it has none.</summary>
+    public float Elevation { get; init; }
+
+    /// <summary>Distance from the viewpoint, meters.</summary>
+    public double Distance { get; init; }
+
+    /// <summary>Azimuth from the viewpoint, degrees clockwise from north [0, 360).</summary>
+    public double Azimuth { get; init; }
+
+    /// <summary>Apparent elevation angle above the eye's horizontal plane (curvature and refraction included), degrees.</summary>
+    public double ElevationAngle { get; init; }
+
+    /// <summary>Position of the summit in the image, pixels.</summary>
+    public double X { get; init; }
+    public double Y { get; init; }
+
+    /// <summary>True when no nearer terrain hides the summit.</summary>
+    public bool Visible { get; init; }
+}
+
+/// <summary>Maps image pixels to view directions.</summary>
+public sealed class PanoramaProjection
+{
+    /// <summary>Azimuth of the left image edge, degrees (may be negative or above 360).</summary>
+    public double AzimuthStart { get; init; }
+
+    /// <summary>Degrees per pixel, horizontally and vertically.</summary>
+    public double DegreesPerPixel { get; init; }
+
+    /// <summary>Elevation angle of the top image edge, degrees.</summary>
+    public double AngleTop { get; init; }
+
+    public int Width { get; init; }
+    public int Height { get; init; }
+
+    public double AzimuthAt(double x) => AzimuthStart + x * DegreesPerPixel;
+    public double AngleAt(double y) => AngleTop - y * DegreesPerPixel;
+
+    /// <summary>Pixel column of an azimuth, or NaN when outside the frame.</summary>
+    public double XOf(double azimuth)
+    {
+        double x = PanoramaGeometry.NormalizeDegrees(azimuth - AzimuthStart) / DegreesPerPixel;
+        return x <= Width ? x : double.NaN;
+    }
+
+    public double YOf(double angle) => (AngleTop - angle) / DegreesPerPixel;
+}
+
+public sealed class PanoramaResult
+{
+    /// <summary>Encoded image (WebP).</summary>
+    public byte[] Image { get; init; } = null!;
+    public string ImageMimeType { get; init; } = "image/webp";
+
+    public PanoramaProjection Projection { get; init; } = null!;
+
+    /// <summary>Ground elevation at the viewpoint, meters.</summary>
+    public float GroundElevation { get; init; }
+
+    /// <summary>Elevation of the eye: ground plus observer height, meters.</summary>
+    public float EyeElevation { get; init; }
+
+    /// <summary>Per column: elevation angle of the skyline, degrees (NaN when the column shows no terrain).</summary>
+    public float[] SkylineAngles { get; init; } = [];
+
+    /// <summary>Per column: distance of the skyline, meters (NaN when the column shows no terrain).</summary>
+    public float[] SkylineDistances { get; init; } = [];
+
+    /// <summary>Summits in the frame, visible or hidden.</summary>
+    public List<PanoramaPeak> Peaks { get; init; } = [];
+
+    public PanoramaTimings Timings { get; init; } = new();
+}
+
+public sealed class PanoramaTimings
+{
+    public long TilesMs { get; set; }
+    public long RenderMs { get; set; }
+    /// <summary>Waiting for the summits (fetched while the tiles load) and placing them; the image is encoded meanwhile.</summary>
+    public long PeaksMs { get; set; }
+    public long EncodeMs { get; set; }
+    public int TerrainTiles { get; set; }
+    public int ImageryTiles { get; set; }
+
+    public override string ToString() => $"tiles {TilesMs} ms ({TerrainTiles} terrain, {ImageryTiles} imagery), render {RenderMs} ms, peaks {PeaksMs} ms, encode {EncodeMs} ms (alongside)";
+}
