@@ -472,6 +472,8 @@ public sealed class PanoramaRenderer
             peaks.Add(new PanoramaPeak
             {
                 Name = c.Name,
+                Kind = c.Kind,
+                Population = c.Population,
                 Latitude = c.Latitude,
                 Longitude = c.Longitude,
                 Elevation = c.Elevation ?? terrainElevation!.Value,

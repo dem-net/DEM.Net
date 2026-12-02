@@ -126,6 +126,7 @@ public class PanoramaTests
         var big = At(0, 20);      // 3000 m above the plain, 20 km north
         var hidden = At(0, 40);   // 1500 m above the plain, right behind it
         var aside = At(30, 40);   // 1500 m above the plain, 40 km NNE, nothing in front
+        var town = At(45, 30);    // on the plain, 30 km NE
         var terrain = new ConeTerrain(
             (big.lat, big.lon, 3000, 8000),
             (hidden.lat, hidden.lon, 1500, 6000),
@@ -141,12 +142,20 @@ public class PanoramaTests
             new PeakCandidate("Hidden", hidden.lat, hidden.lon, 2000),
             new PeakCandidate("Aside", aside.lat, aside.lon, 2000),
             new PeakCandidate("Behind me", At(180, 10).lat, At(180, 10).lon, 900),
+            new PeakCandidate("Town", town.lat, town.lon, null, "town", 12_000),
         ], output);
 
-        Assert.Equal(3, peaks.Count); // "Behind me" is out of frame
+        Assert.Equal(4, peaks.Count); // "Behind me" is out of frame
         Assert.True(peaks.Single(p => p.Name == "Big").Visible);
         Assert.False(peaks.Single(p => p.Name == "Hidden").Visible);
         Assert.True(peaks.Single(p => p.Name == "Aside").Visible);
+
+        // a place has no elevation of its own: it sits on the terrain, and keeps its kind and population
+        var townPeak = peaks.Single(p => p.Name == "Town");
+        Assert.Equal("town", townPeak.Kind);
+        Assert.Equal(12_000, townPeak.Population);
+        Assert.Null(peaks.Single(p => p.Name == "Big").Kind);
+        Assert.InRange(townPeak.Elevation, 400, 600);
 
         // the big summit is at the top of the skyline, where expected
         var bigPeak = peaks.Single(p => p.Name == "Big");
