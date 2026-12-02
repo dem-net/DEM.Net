@@ -41,11 +41,11 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
     private readonly ILogger<PanoramaService> _logger = logger ?? NullLogger<PanoramaService>.Instance;
 
     /// <param name="request">The view</param>
-    /// <param name="peaks">Summits to place, typically fetched while the tiles load; null for none</param>
+    /// <param name="findPeaks">Finds the summits to place; run on the thread pool while the tiles load. Null for none</param>
     /// <param name="cancellationToken">Cancels the render</param>
     /// <exception cref="ArgumentException">Invalid request</exception>
     /// <exception cref="PanoramaTooLargeException">Too many tiles</exception>
-    public async Task<PanoramaResult> RenderAsync(PanoramaRequest request, Task<IReadOnlyList<PeakCandidate>>? peaks = null,
+    public async Task<PanoramaResult> RenderAsync(PanoramaRequest request, Func<CancellationToken, IReadOnlyList<PeakCandidate>>? findPeaks = null,
         CancellationToken cancellationToken = default)
     {
         string? error = request.Validate();
@@ -55,6 +55,9 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         var sw = Stopwatch.StartNew();
         var lod = new PanoramaLod(request);
 
+        var peaksTask = findPeaks != null
+            ? Task.Run(() => findPeaks(cancellationToken), cancellationToken)
+            : Task.FromResult<IReadOnlyList<PeakCandidate>>([]);
         var terrainTask = LoadTerrainAsync(request, lod, cancellationToken);
         var imageryTask = request.Imagery != null ? LoadImageryAsync(request, lod, cancellationToken) : Task.FromResult<ImageryTileSet?>(null);
         var terrain = await terrainTask.ConfigureAwait(false);
@@ -81,7 +84,7 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
             timings.EncodeMs = encodeWatch.ElapsedMilliseconds;
             return bytes;
         }, cancellationToken);
-        var candidates = peaks != null ? await peaks.ConfigureAwait(false) : [];
+        var candidates = await peaksTask.ConfigureAwait(false);
         var placed = renderer.PlacePeaks(candidates, output);
         timings.PeaksMs = sw.ElapsedMilliseconds;
         byte[] image = await encoding.ConfigureAwait(false);

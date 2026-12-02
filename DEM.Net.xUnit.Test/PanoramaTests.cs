@@ -258,7 +258,7 @@ public class PanoramaRenderTests(DemNetFixture fixture) : IClassFixture<DemNetFi
             new("Dôme du Goûter", 45.84278, 6.84167, 4304),
         ];
 
-        var result = await _panorama.RenderAsync(request, System.Threading.Tasks.Task.FromResult(candidates));
+        var result = await _panorama.RenderAsync(request, _ => candidates);
         string file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"panorama-brevent{(draft ? "-draft" : "")}.jpg");
         await System.IO.File.WriteAllBytesAsync(file, result.Image);
 
