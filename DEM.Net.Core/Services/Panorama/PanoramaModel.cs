@@ -154,9 +154,11 @@ public sealed class PanoramaTimings
 {
     public long TilesMs { get; set; }
     public long RenderMs { get; set; }
+    /// <summary>Waiting for the summits (fetched while the tiles load) and placing them; the image is encoded meanwhile.</summary>
+    public long PeaksMs { get; set; }
     public long EncodeMs { get; set; }
     public int TerrainTiles { get; set; }
     public int ImageryTiles { get; set; }
 
-    public override string ToString() => $"tiles {TilesMs} ms ({TerrainTiles} terrain, {ImageryTiles} imagery), render {RenderMs} ms, encode {EncodeMs} ms";
+    public override string ToString() => $"tiles {TilesMs} ms ({TerrainTiles} terrain, {ImageryTiles} imagery), render {RenderMs} ms, peaks {PeaksMs} ms, encode {EncodeMs} ms (alongside)";
 }

@@ -70,13 +70,21 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
 
         var renderer = new PanoramaRenderer(request, lod, terrain, imagery, eye);
         var output = renderer.Render(cancellationToken);
-        var candidates = peaks != null ? await peaks.ConfigureAwait(false) : [];
-        var placed = renderer.PlacePeaks(candidates, output);
         timings.RenderMs = sw.ElapsedMilliseconds;
 
+        // the image is encoded while the summits arrive and are placed: both only read the output
         sw.Restart();
-        byte[] image = Encode(output.Pixels, output.Projection.Width, output.Projection.Height, request.Draft);
-        timings.EncodeMs = sw.ElapsedMilliseconds;
+        var encoding = Task.Run(() =>
+        {
+            var encodeWatch = Stopwatch.StartNew();
+            byte[] bytes = Encode(output.Pixels, output.Projection.Width, output.Projection.Height, request.Draft);
+            timings.EncodeMs = encodeWatch.ElapsedMilliseconds;
+            return bytes;
+        }, cancellationToken);
+        var candidates = peaks != null ? await peaks.ConfigureAwait(false) : [];
+        var placed = renderer.PlacePeaks(candidates, output);
+        timings.PeaksMs = sw.ElapsedMilliseconds;
+        byte[] image = await encoding.ConfigureAwait(false);
 
         _logger.LogInformation("Panorama {Width}x{Height} at {Lat:F5},{Lon:F5} az {Azimuth:F1} fov {Fov:F0} to {Distance:F0} km{Draft}: {Timings}",
             output.Projection.Width, output.Projection.Height, request.Latitude, request.Longitude, request.Azimuth, request.Fov,
@@ -117,13 +125,15 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         if (keys.Count > MaxTerrainTiles)
             throw new PanoramaTooLargeException($"This view needs {keys.Count} terrain tiles (maximum {MaxTerrainTiles}): reduce the distance or the field of view.");
 
+        // decoding and shading are CPU work: every core; only the downloads share MaxTerrainDownloads
         var tiles = new ConcurrentDictionary<TileKey, TerrainTile>();
-        await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = MaxTerrainDownloads, CancellationToken = cancellationToken },
-            async (key, ct) => tiles[key] = await GetTerrainTileAsync(key, ct).ConfigureAwait(false)).ConfigureAwait(false);
+        using var downloads = new SemaphoreSlim(MaxTerrainDownloads);
+        await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = cancellationToken },
+            async (key, ct) => tiles[key] = await GetTerrainTileAsync(key, downloads, ct).ConfigureAwait(false)).ConfigureAwait(false);
         return new TerrainTileSet(tiles);
     }
 
-    private async Task<TerrainTile> GetTerrainTileAsync(TileKey key, CancellationToken cancellationToken)
+    private async Task<TerrainTile> GetTerrainTileAsync(TileKey key, SemaphoreSlim downloads, CancellationToken cancellationToken)
     {
         string cacheKey = "panorama-terrain:" + key;
         if (cache.TryGetValue(cacheKey, out TerrainTile? cached) && cached != null)
@@ -135,7 +145,11 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         var inside = new BoundingBox(bounds.xMin + 1, bounds.xMax - 1, bounds.yMin + 1, bounds.yMax - 1) { SRID = Reprojection.SRID_PROJECTED_MERCATOR };
         var report = (await rasterService.GenerateReportAsync(dataSet, inside, cancellationToken).ConfigureAwait(false)).Single();
         if (!File.Exists(report.LocalName))
-            await rasterService.DownloadRasterFileAsync(report, dataSet, cancellationToken).ConfigureAwait(false);
+        {
+            await downloads.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { await rasterService.DownloadRasterFileAsync(report, dataSet, cancellationToken).ConfigureAwait(false); }
+            finally { downloads.Release(); }
+        }
 
         byte[] bytes = await File.ReadAllBytesAsync(report.LocalName, cancellationToken).ConfigureAwait(false);
         float[] heights = TerrariumFile.Decode(bytes, out int size);
@@ -168,7 +182,8 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
 
         var tiles = new ConcurrentDictionary<TileKey, ImageryTile>();
         int failed = 0;
-        await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, provider.MaxDegreeOfParallelism), CancellationToken = cancellationToken },
+        // decoding is CPU work: every core; downloads are limited per host by ImageryCache's TileDownloadThrottle
+        await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(provider.MaxDegreeOfParallelism, Environment.ProcessorCount), CancellationToken = cancellationToken },
             async (key, ct) =>
             {
                 var tile = await GetImageryTileAsync(provider, key, ct).ConfigureAwait(false);
