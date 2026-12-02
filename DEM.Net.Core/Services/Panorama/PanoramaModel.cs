@@ -66,13 +66,22 @@ public sealed class PanoramaRequest
     public int RenderWidth => Draft ? Math.Min(Width, MaxDraftWidth) : Width;
 }
 
-/// <summary>A summit to place on the panorama.</summary>
-public readonly record struct PeakCandidate(string Name, double Latitude, double Longitude, float? Elevation);
+/// <summary>A summit, or a named place, to place on the panorama.</summary>
+/// <param name="Elevation">From the source data; the terrain's when null (places usually have none)</param>
+/// <param name="Kind">What it is, as the caller names it ("peak", "volcano", "city", "town"); carried to <see cref="PanoramaPeak.Kind"/></param>
+/// <param name="Population">For places, when known</param>
+public readonly record struct PeakCandidate(string Name, double Latitude, double Longitude, float? Elevation, string? Kind = null, long? Population = null);
 
-/// <summary>A summit inside the panorama frame.</summary>
+/// <summary>A summit, or a named place, inside the panorama frame.</summary>
 public sealed class PanoramaPeak
 {
     public string Name { get; init; } = null!;
+
+    /// <summary><see cref="PeakCandidate.Kind"/>.</summary>
+    public string? Kind { get; init; }
+
+    /// <summary><see cref="PeakCandidate.Population"/>.</summary>
+    public long? Population { get; init; }
     public double Latitude { get; init; }
     public double Longitude { get; init; }
 
