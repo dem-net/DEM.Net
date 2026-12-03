@@ -172,6 +172,31 @@ public class PanoramaTests
         Assert.InRange(output.Projection.Height, (int)(0.18 * w), (int)(0.75 * w));
     }
 
+    [Fact(DisplayName = "The frame reaches down to the valley floor seen from above it")]
+    public void ValleyBelow()
+    {
+        var big = At(0, 20);
+        var terrain = new ConeTerrain((big.lat, big.lon, 3000, 8000));
+        // the eye 100 m above the plain: the ground 250 m away is 21.8° down, everything farther is drawn above it
+        var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 0, Fov = 90, Width = 900, MaxDistanceKm = 60 };
+        var output = new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 600).Render();
+        var p = output.Projection;
+        Assert.InRange(p.AngleAt(p.Height), -23, -21.5);
+        Assert.True(p.Height <= PanoramaRenderer.MaxHeightRatio * p.Width);
+        // the bottom row shows the foreground, not farther terrain
+        Assert.True(output.Depth[(p.Height - 1) * p.Width + p.Width / 2] <= PanoramaRenderer.ForegroundDistance);
+
+        // on the plain itself, the frame is as before: a little below the lowest skyline
+        var flat = new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502).Render().Projection;
+        Assert.InRange(flat.AngleAt(flat.Height), -8, -1);
+
+        // a compact frame: as before, the valley cut
+        var compactRequest = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 0, Fov = 90, Width = 900, MaxDistanceKm = 60, FullVerticalExtent = false };
+        var compact = new PanoramaRenderer(compactRequest, new PanoramaLod(compactRequest), terrain, null, 600).Render().Projection;
+        Assert.True(compact.AngleAt(compact.Height) > -15);
+        Assert.True(compact.Height < p.Height);
+    }
+
     [Fact(DisplayName = "A summit hidden by its own shoulder is seen; one hidden by another top across a col is not")]
     public void PeakBehindItsShoulder()
     {
@@ -428,6 +453,18 @@ public class PanoramaRenderTests(DemNetFixture fixture) : IClassFixture<DemNetFi
         Assert.True(result.Peaks.Single(p => p.Name == "Mont Blanc").Visible);
         Assert.True(result.Peaks.Single(p => p.Name == "Aiguille du Midi").Visible);
         Assert.Equal(request.RenderWidth, result.Projection.Width);
+    }
+
+    [Fact(DisplayName = "Machu Picchu: the frame reaches down into the Urubamba gorge")]
+    public async System.Threading.Tasks.Task MachuPicchuGorge()
+    {
+        var request = new PanoramaRequest { Latitude = -13.16561, Longitude = -72.54497, Azimuth = 358.4, Fov = 90, Width = 1620, MaxDistanceKm = 100 };
+        var result = await _panorama.RenderAsync(request);
+        var p = result.Projection;
+        // the slope drops about 26° below the eye within 250 m; a compact frame stops at -1°
+        Assert.InRange(p.AngleAt(p.Height), -28, -24);
+        var compact = (await _panorama.RenderAsync(new PanoramaRequest { Latitude = -13.16561, Longitude = -72.54497, Azimuth = 358.4, Fov = 90, Width = 1620, MaxDistanceKm = 100, FullVerticalExtent = false })).Projection;
+        Assert.InRange(compact.AngleAt(compact.Height), -3, 0);
     }
 
     [Fact(DisplayName = "Pic du Midi de Bigorre seen from its foot, over its own slope")]
