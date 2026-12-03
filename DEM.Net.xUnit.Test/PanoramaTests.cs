@@ -172,6 +172,44 @@ public class PanoramaTests
         Assert.InRange(output.Projection.Height, (int)(0.18 * w), (int)(0.75 * w));
     }
 
+    [Fact(DisplayName = "A summit hidden by its own shoulder is seen; one hidden by another top across a col is not")]
+    public void PeakBehindItsShoulder()
+    {
+        // a broad mountain 10 km north whose shoulder, 400 m nearer, rises just above the summit point
+        var summit = At(0, 10);
+        var shoulder = At(0, 9.6);
+        // a summit 10 km NNE with a separate, nearer top in front of it, a deep col between them
+        var behind = At(30, 10);
+        var front = At(30, 9.3);
+        var terrain = new ConeTerrain(
+            (summit.lat, summit.lon, 2000, 8000),
+            (shoulder.lat, shoulder.lon, 2100, 1500),
+            (behind.lat, behind.lon, 2000, 1500),
+            (front.lat, front.lon, 2100, 600));
+
+        var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 10, Fov = 90, Width = 900, MaxDistanceKm = 30 };
+        var renderer = new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502);
+        var output = renderer.Render();
+        var peaks = renderer.PlacePeaks(
+        [
+            new PeakCandidate("Summit", summit.lat, summit.lon, 2500),
+            new PeakCandidate("Behind", behind.lat, behind.lon, 2500),
+        ], output);
+
+        var seen = peaks.Single(p => p.Name == "Summit");
+        Assert.False(PanoramaRenderer.IsVisible(output, seen.X, output.Projection.YOf(PanoramaGeometry.ElevationAngle(2500, 502, seen.Distance, request.Refraction)), seen.Distance));
+        Assert.True(seen.Visible);
+        // labelled on the top that is seen: the shoulder, with the sky right above it
+        Assert.Equal(output.SkylineAngles[(int)seen.X], seen.ElevationAngle, 0);
+        int w = output.Projection.Width;
+        Assert.True(float.IsPositiveInfinity(output.Depth[((int)seen.Y - 2) * w + (int)seen.X]));
+
+        var hidden = peaks.Single(p => p.Name == "Behind");
+        Assert.False(PanoramaRenderer.IsVisible(output, hidden.X, hidden.Y, hidden.Distance, out double occluder));
+        Assert.InRange(occluder, 9000, 9500); // close enough to be its shoulder, but a col lies between
+        Assert.False(hidden.Visible);
+    }
+
     [Fact(DisplayName = "360° view wraps around")]
     public void FullCircle()
     {
@@ -275,5 +313,25 @@ public class PanoramaRenderTests(DemNetFixture fixture) : IClassFixture<DemNetFi
         Assert.True(result.Peaks.Single(p => p.Name == "Mont Blanc").Visible);
         Assert.True(result.Peaks.Single(p => p.Name == "Aiguille du Midi").Visible);
         Assert.Equal(draft ? PanoramaRequest.MaxDraftWidth : request.Width, result.Projection.Width);
+    }
+
+    [Fact(DisplayName = "Pic du Midi de Bigorre seen from its foot, over its own slope")]
+    public async System.Threading.Tasks.Task PicDuMidiOverItsOwnSlope()
+    {
+        var request = new PanoramaRequest { Latitude = 42.92942, Longitude = 0.18011, Azimuth = 313.2, Fov = 90, MaxDistanceKm = 100, Width = 1620 };
+        IReadOnlyList<PeakCandidate> candidates =
+        [
+            new("Pic du Midi de Bigorre", 42.936773, 0.14161, 2877),
+            new("Pène Blanque", 42.935768, 0.129776, 2714),
+            new("la Picarde", 42.92924, 0.156748, 2281),
+        ];
+
+        var result = await _panorama.RenderAsync(request, _ => candidates);
+        // its convex south face, rising steadily to the top, rises just above the summit point: the top seen is
+        // labelled, on the skyline
+        var pk = result.Peaks.Single(p => p.Name == "Pic du Midi de Bigorre");
+        Assert.True(pk.Visible);
+        Assert.Equal(result.Projection.YOf(result.SkylineAngles[(int)pk.X]), pk.Y, 0);
+        Assert.False(result.Peaks.Single(p => p.Name == "Pène Blanque").Visible); // behind Pic du Midi, from here
     }
 }
