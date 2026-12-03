@@ -38,7 +38,7 @@ public interface IPanoramaTerrain
 /// when it rises above everything nearer, filling the rows between the previous horizon and its own elevation
 /// angle. A depth buffer (distance per pixel) gives the ridge lines and the summit visibility tests.
 /// </summary>
-public sealed class PanoramaRenderer
+public sealed partial class PanoramaRenderer
 {
     // Colours
     private static readonly Rgb SkyHorizon = new(216, 228, 240);
@@ -109,6 +109,15 @@ public sealed class PanoramaRenderer
         public byte[] Pixels { get; init; } = null!;
         /// <summary>Distance per pixel, meters; +∞ for the sky.</summary>
         public float[] Depth { get; init; } = null!;
+        /// <summary>
+        /// <see cref="Depth"/> of the terrain alone, before the buildings (the same array without them): summits and
+        /// places are tested against the terrain, a town is not hidden by its own nearer houses.
+        /// </summary>
+        public float[] TerrainDepth { get; init; } = null!;
+        /// <summary>Buildings drawn.</summary>
+        public int Buildings { get; init; }
+        /// <summary>Time spent on the buildings, ms.</summary>
+        public long BuildingsMs { get; init; }
         public float[] SkylineAngles { get; init; } = null!;
         public float[] SkylineDistances { get; init; } = null!;
     }
@@ -174,9 +183,16 @@ public sealed class PanoramaRenderer
         return (u, 0.5 - Math.Log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI));
     }
 
-    public Output Render(CancellationToken cancellationToken = default)
+    public Output Render(CancellationToken cancellationToken = default) => Render(null, cancellationToken);
+
+    /// <param name="buildings">3D buildings to draw over the terrain, null for none</param>
+    public Output Render(IReadOnlyList<PanoramaBuilding>? buildings, CancellationToken cancellationToken = default)
     {
-        var (angleTop, height) = VerticalRange(cancellationToken);
+        var buildingsWatch = System.Diagnostics.Stopwatch.StartNew();
+        var prepared = buildings is { Count: > 0 } ? PrepareBuildings(buildings, cancellationToken) : [];
+        long prepareMs = buildingsWatch.ElapsedMilliseconds;
+
+        var (angleTop, height) = VerticalRange(BuildingsTopAngle(prepared), cancellationToken);
         var projection = new PanoramaProjection
         {
             AzimuthStart = _azimuthStart,
@@ -206,10 +222,29 @@ public sealed class PanoramaRenderer
         }, _ => { });
 
         cancellationToken.ThrowIfCancellationRequested();
+        var terrainDepth = depth;
+        int drawn = 0;
+        if (prepared.Count > 0)
+        {
+            buildingsWatch.Restart();
+            terrainDepth = (float[])depth.Clone();
+            drawn = DrawBuildings(projection, prepared, pixels, depth, cancellationToken);
+            buildingsWatch.Stop();
+        }
         PaintSky(projection, pixels, depth);
         DrawRidgeLines(height, pixels, depth);
 
-        return new Output { Projection = projection, Pixels = pixels, Depth = depth, SkylineAngles = skyAngles, SkylineDistances = skyDistances };
+        return new Output
+        {
+            Projection = projection,
+            Pixels = pixels,
+            Depth = depth,
+            TerrainDepth = terrainDepth,
+            Buildings = drawn,
+            BuildingsMs = prepared.Count > 0 ? prepareMs + buildingsWatch.ElapsedMilliseconds : prepareMs,
+            SkylineAngles = skyAngles,
+            SkylineDistances = skyDistances,
+        };
     }
 
     private void RenderColumn(int x, int height, double[] rowTan, byte[] pixels, float[] depth, float[] skyAngles, float[] skyDistances,
@@ -304,7 +339,8 @@ public sealed class PanoramaRenderer
     /// <see cref="PanoramaRequest.FullVerticalExtent"/>, the whole terrain below it, down to the edge of the
     /// <see cref="ForegroundDistance"/> foreground: everything farther is drawn above that edge.
     /// </summary>
-    private (double angleTop, int height) VerticalRange(CancellationToken cancellationToken)
+    /// <param name="buildingsTop">Elevation angle of the highest building roof in the frame, degrees (-∞ for none)</param>
+    private (double angleTop, int height) VerticalRange(double buildingsTop, CancellationToken cancellationToken)
     {
         int scale = _request.PixelScale;
         int stride = Math.Max(1, _width / (400 * scale));
@@ -349,6 +385,8 @@ public sealed class PanoramaRenderer
         }
 
         double range = maxSky - minSky;
+        // a tower near the viewpoint may rise above the skyline
+        maxSky = Math.Max(maxSky, buildingsTop);
         // room for labels above the highest summit: about 160 px (of a standard render), at least half a degree
         double top = maxSky + Math.Max(0.5, Math.Max(160 * scale * _degPerPx, 0.15 * range));
         double bottom = minSky - Math.Max(2, 0.6 * range);
@@ -387,9 +425,11 @@ public sealed class PanoramaRenderer
             color = Palette(s.Elevation, s.Slope).Scale(0.32 + 0.85 * s.Shade);
         }
 
-        double haze = MaxHaze * (1 - Math.Exp(-d / HazeDistance));
-        return Rgb.Lerp(color, Haze, haze);
+        return WithHaze(color, d);
     }
+
+    /// <summary>Aerial perspective: farther surfaces fade into the haze colour.</summary>
+    private static Rgb WithHaze(Rgb color, double distance) => Rgb.Lerp(color, Haze, MaxHaze * (1 - Math.Exp(-distance / HazeDistance)));
 
     /// <summary>Shaded relief colours: vegetation, alpine meadows, rock on steep slopes and high up, snow.</summary>
     internal static Rgb Palette(float elevation, float slope)
@@ -561,7 +601,7 @@ public sealed class PanoramaRenderer
             int column = ((xi % projection.Width) + projection.Width) % projection.Width; // 360° views wrap
             double nearest = double.PositiveInfinity;
             for (int yi = 0; yi <= lastRow; yi++)
-                nearest = Math.Min(nearest, output.Depth[yi * projection.Width + column]);
+                nearest = Math.Min(nearest, output.TerrainDepth[yi * projection.Width + column]);
             if (nearest >= nearer) return true;
             occluder = Math.Max(occluder, nearest);
         }
@@ -605,7 +645,7 @@ public sealed class PanoramaRenderer
         int column = (((int)Math.Floor(x) % projection.Width) + projection.Width) % projection.Width;
         double farthest = distance + Math.Max(150, 0.02 * distance);
         int row = Math.Min(projection.Height - 1, (int)Math.Floor(y));
-        while (row > 0 && output.Depth[(row - 1) * projection.Width + column] <= farthest) row--;
+        while (row > 0 && output.TerrainDepth[(row - 1) * projection.Width + column] <= farthest) row--;
         return row;
     }
 

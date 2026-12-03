@@ -45,11 +45,13 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
 
     /// <param name="request">The view</param>
     /// <param name="findPeaks">Finds the summits to place; run on the thread pool while the tiles load. Null for none</param>
+    /// <param name="findBuildings">Finds the 3D buildings to draw, when <see cref="PanoramaRequest.Buildings"/> is set; run on the
+    /// thread pool while the tiles load. Null for none</param>
     /// <param name="cancellationToken">Cancels the render</param>
     /// <exception cref="ArgumentException">Invalid request</exception>
     /// <exception cref="PanoramaTooLargeException">Too many tiles</exception>
     public async Task<PanoramaResult> RenderAsync(PanoramaRequest request, Func<CancellationToken, IReadOnlyList<PeakCandidate>>? findPeaks = null,
-        CancellationToken cancellationToken = default)
+        Func<CancellationToken, IReadOnlyList<PanoramaBuilding>>? findBuildings = null, CancellationToken cancellationToken = default)
     {
         string? error = request.Validate();
         if (error != null) throw new ArgumentException(error, nameof(request));
@@ -61,6 +63,15 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         var peaksTask = findPeaks != null
             ? Task.Run(() => findPeaks(cancellationToken), cancellationToken)
             : Task.FromResult<IReadOnlyList<PeakCandidate>>([]);
+        var buildingsTask = findBuildings != null && request.Buildings
+            ? Task.Run(() =>
+            {
+                var watch = Stopwatch.StartNew();
+                var found = findBuildings(cancellationToken);
+                timings.BuildingsFetchMs = watch.ElapsedMilliseconds;
+                return found;
+            }, cancellationToken)
+            : Task.FromResult<IReadOnlyList<PanoramaBuilding>>([]);
         var terrainTask = LoadTerrainAsync(request, lod, cancellationToken);
         var imageryTask = request.Imagery != null ? LoadImageryAsync(request, lod, cancellationToken) : Task.FromResult<ImageryTileSet?>(null);
         var terrain = await terrainTask.ConfigureAwait(false);
@@ -74,9 +85,12 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         float ground = terrain.TrySample(u0, v0, PanoramaLod.TerrainMaxZoom, out var s) ? Math.Max(0, s.Elevation) : 0;
         float eye = ground + (float)request.ObserverHeight;
 
+        var buildings = await buildingsTask.ConfigureAwait(false);
         var renderer = new PanoramaRenderer(request, lod, terrain, imagery, eye);
-        var output = renderer.Render(cancellationToken);
+        var output = renderer.Render(buildings, cancellationToken);
         timings.RenderMs = sw.ElapsedMilliseconds;
+        timings.BuildingsMs = output.BuildingsMs;
+        timings.Buildings = output.Buildings;
 
         // the image is encoded while the summits arrive and are placed: both only read the output
         sw.Restart();

@@ -421,6 +421,145 @@ public class PanoramaTests
         Assert.True(hPeaks.Single(p => p.Name == "Big").Visible);
         Assert.False(hPeaks.Single(p => p.Name == "Hidden").Visible);
     }
+
+    /// <summary>A box building centred <paramref name="distance"/> meters away, its sides facing the cardinal directions.</summary>
+    private static PanoramaBuilding Box(double azimuth, double distance, double size, float height, uint[]? colors = null)
+    {
+        var (lat, lon) = PanoramaGeometry.Destination(Lat0, Lon0, azimuth, distance);
+        double dLat = size / 2 / (PanoramaGeometry.EarthRadius * PanoramaGeometry.DegToRad);
+        double dLon = dLat / Math.Cos(lat * PanoramaGeometry.DegToRad);
+        double[] lats = [lat - dLat, lat - dLat, lat + dLat, lat + dLat];
+        double[] lons = [lon - dLon, lon + dLon, lon + dLon, lon - dLon];
+        // 0-3 the ground ring, 4-7 the roof ring
+        int[] indices = [4, 5, 6, 4, 6, 7];
+        var walls = new List<int>(indices);
+        for (int i = 0; i < 4; i++)
+        {
+            int j = (i + 1) % 4;
+            walls.AddRange([i, j, j + 4, i, j + 4, i + 4]);
+        }
+        return new PanoramaBuilding
+        {
+            Latitudes = [.. lats, .. lats],
+            Longitudes = [.. lons, .. lons],
+            Heights = [0, 0, 0, 0, height, height, height, height],
+            Indices = [.. walls],
+            Colors = colors,
+        };
+    }
+
+    private static (PanoramaRenderer renderer, PanoramaRenderer.Output output) RenderBuildings(IPanoramaTerrain terrain, IReadOnlyList<PanoramaBuilding> buildings,
+        double azimuth = 0, double fov = 60, int width = 600, double buildingsKm = 5)
+    {
+        var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = azimuth, Fov = fov, Width = width, MaxDistanceKm = 30,
+            Buildings = true, BuildingsMaxDistanceKm = buildingsKm };
+        var renderer = new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502);
+        return (renderer, renderer.Render(buildings));
+    }
+
+    private static int PixelAt(PanoramaRenderer.Output output, double azimuth, double angle)
+    {
+        var p = output.Projection;
+        return (int)Math.Floor(p.YOf(angle)) * p.Width + (int)Math.Floor(p.XOf(azimuth));
+    }
+
+    [Fact(DisplayName = "Buildings: a box in front is drawn on the terrain, at its distance, up to its roof")]
+    public void BuildingInFront()
+    {
+        // on the plain at 500 m, eye at 502: 40 m wide, 30 m tall, its front 480 m away
+        var (_, output) = RenderBuildings(new ConeTerrain(), [Box(0, 500, 40, 30)]);
+        Assert.Equal(1, output.Buildings);
+
+        double top = PanoramaGeometry.ElevationAngle(530, 502, 480, 0.13); // 3.3°
+        int wall = PixelAt(output, 0, top / 2);
+        Assert.InRange(output.Depth[wall], 470, 500);
+        Assert.True(float.IsPositiveInfinity(output.TerrainDepth[wall])); // the sky, without the building
+        Assert.NotEqual(output.Pixels[wall * 3 + 2], output.Pixels[(wall - 40 * output.Projection.Width) * 3 + 2]); // not the sky colour above
+        Assert.True(float.IsPositiveInfinity(output.Depth[PixelAt(output, 0, top + 0.5)]));
+        // beside it, the sky
+        Assert.True(float.IsPositiveInfinity(output.Depth[PixelAt(output, 10, top / 2)]));
+        // the wall reaches the ground: the plain right below it is hidden
+        Assert.InRange(output.Depth[PixelAt(output, 0, -0.05)], 470, 500);
+    }
+
+    [Fact(DisplayName = "Buildings: hidden behind a mountain, hiding the mountain in front of it")]
+    public void BuildingsAndTerrainOcclusion()
+    {
+        var hill = At(0, 2);
+        var terrain = new ConeTerrain((hill.lat, hill.lon, 1000, 1500));
+
+        var (_, behind) = RenderBuildings(terrain, [Box(0, 4000, 40, 30)]);
+        Assert.Equal(0, behind.Buildings);
+        Assert.Equal(behind.TerrainDepth, behind.Depth);
+
+        // 60 m tall, 300 m away: over the hill's slope
+        var (_, front) = RenderBuildings(terrain, [Box(0, 300, 40, 60)]);
+        Assert.Equal(1, front.Buildings);
+        int p = PixelAt(front, 0, 5);
+        Assert.InRange(front.TerrainDepth[p], 500, 2000); // the hill's slope starts 500 m away
+        Assert.InRange(front.Depth[p], 270, 300);
+    }
+
+    [Fact(DisplayName = "Buildings: a 360° view draws a building across north on both edges")]
+    public void BuildingAcrossNorth()
+    {
+        var (_, output) = RenderBuildings(new ConeTerrain(), [Box(0, 400, 60, 30)], azimuth: 180, fov: 360, width: 1440);
+        Assert.Equal(1, output.Buildings);
+        var p = output.Projection;
+        int row = (int)p.YOf(2) * p.Width;
+        Assert.InRange(output.Depth[row], 370, 400);
+        Assert.InRange(output.Depth[row + p.Width - 1], 370, 400);
+    }
+
+    [Fact(DisplayName = "Buildings: a tower near the viewpoint raises the frame; far buildings are not drawn")]
+    public void BuildingsFrameAndDistance()
+    {
+        var (_, plain) = RenderBuildings(new ConeTerrain(), []);
+        var (_, tower) = RenderBuildings(new ConeTerrain(), [Box(0, 160, 20, 200)]);
+        double top = PanoramaGeometry.ElevationAngle(700, 502, 150, 0.13); // 52.9°
+        Assert.True(plain.Projection.AngleTop < top);
+        Assert.True(tower.Projection.AngleTop > top, $"{tower.Projection.AngleTop}");
+        Assert.True(float.IsPositiveInfinity(tower.Depth[PixelAt(tower, 0, top + 0.5)]));
+        Assert.InRange(tower.Depth[PixelAt(tower, 0, top - 1)], 140, 170);
+
+        var (_, far) = RenderBuildings(new ConeTerrain(), [Box(0, 3000, 100, 80)], buildingsKm: 2);
+        Assert.Equal(0, far.Buildings);
+        var (_, near) = RenderBuildings(new ConeTerrain(), [Box(0, 3000, 100, 80)], buildingsKm: 5);
+        Assert.Equal(1, near.Buildings);
+    }
+
+    [Fact(DisplayName = "Buildings: own colours, lit by the sun; malformed meshes are ignored")]
+    public void BuildingColors()
+    {
+        // the south face, seen from the south: lit less than the roof by a north-west sun, not black
+        var (_, output) = RenderBuildings(new ConeTerrain(), [Box(0, 500, 40, 30, [.. Enumerable.Repeat(0xFF0000u, 8)])]);
+        int wall = PixelAt(output, 0, 1.5);
+        Assert.InRange(output.Pixels[wall * 3], 90, 255);
+        Assert.InRange(output.Pixels[wall * 3 + 1], 0, 40);
+
+        var broken = new PanoramaBuilding { Latitudes = [Lat0, Lat0, Lat0], Longitudes = [Lon0, Lon0, Lon0], Heights = [0, 0], Indices = [0, 1, 2] };
+        var outOfRange = Box(0, 500, 40, 30) is var b ? new PanoramaBuilding { Latitudes = b.Latitudes, Longitudes = b.Longitudes, Heights = b.Heights, Indices = [0, 1, 99] } : null!;
+        var (_, ignored) = RenderBuildings(new ConeTerrain(), [broken, outOfRange]);
+        Assert.Equal(0, ignored.Buildings);
+    }
+
+    [Fact(DisplayName = "Buildings: labels are tested against the terrain, a town is not hidden by its own houses")]
+    public void BuildingsAndLabels()
+    {
+        var town = At(0, 1.5);
+        var (renderer, output) = RenderBuildings(new ConeTerrain(), [Box(0, 600, 200, 25)]);
+        var peak = Assert.Single(renderer.PlacePeaks([new PeakCandidate("Town", town.lat, town.lon, null, "town")], output));
+        Assert.True(peak.Visible);
+    }
+
+    [Fact(DisplayName = "Buildings: request validation")]
+    public void BuildingsValidation()
+    {
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, BuildingsMaxDistanceKm = 0.1 }.Validate());
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, BuildingsMaxDistanceKm = 20 }.Validate());
+        Assert.Null(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Buildings = true, BuildingsMaxDistanceKm = 15 }.Validate());
+        Assert.Equal(5000, new PanoramaRequest { MaxDistanceKm = 5, BuildingsMaxDistanceKm = 15 }.BuildingsMaxDistance);
+    }
 }
 
 // Downloads Mapterhorn tiles: excluded from CI (dotnet test --filter Category!=Network)
