@@ -32,12 +32,6 @@ public interface IPanoramaTerrain
     bool TrySample(double u, double v, int zoom, ref object? hint, out TerrainSample sample) => TrySample(u, v, zoom, out sample);
 }
 
-/// <summary>Imagery colour lookup, same coordinates as <see cref="IPanoramaTerrain"/>.</summary>
-public interface IPanoramaImagery
-{
-    bool TrySample(double u, double v, int zoom, out byte r, out byte g, out byte b);
-}
-
 /// <summary>
 /// Floating horizon renderer. Each image column is one azimuth: the ray is marched outward and a sample is drawn
 /// when it rises above everything nearer, filling the rows between the previous horizon and its own elevation
@@ -58,7 +52,7 @@ public sealed class PanoramaRenderer
     private readonly PanoramaRequest _request;
     private readonly PanoramaLod _lod;
     private readonly IPanoramaTerrain _terrain;
-    private readonly IPanoramaImagery? _imagery;
+    private readonly ImageryTileSet? _imagery;
     private readonly float _eye;
 
     private readonly int _width;
@@ -68,7 +62,7 @@ public sealed class PanoramaRenderer
     private readonly double[] _sinD, _cosD, _drop;
     private readonly double[] _sinAz, _cosAz;
 
-    public PanoramaRenderer(PanoramaRequest request, PanoramaLod lod, IPanoramaTerrain terrain, IPanoramaImagery? imagery, float eyeElevation)
+    public PanoramaRenderer(PanoramaRequest request, PanoramaLod lod, IPanoramaTerrain terrain, ImageryTileSet? imagery, float eyeElevation)
     {
         _request = request;
         _lod = lod;
@@ -298,7 +292,8 @@ public sealed class PanoramaRenderer
     /// </summary>
     private (double angleTop, int height) VerticalRange(CancellationToken cancellationToken)
     {
-        int stride = Math.Max(1, _width / 400);
+        int scale = _request.PixelScale;
+        int stride = Math.Max(1, _width / (400 * scale));
         var distances = _lod.Distances;
         int columns = (_width + stride - 1) / stride;
         var maxima = new double[columns];
@@ -337,13 +332,13 @@ public sealed class PanoramaRenderer
         }
 
         double range = maxSky - minSky;
-        // room for labels above the highest summit: about 160 px, at least half a degree
-        double top = maxSky + Math.Max(0.5, Math.Max(160 * _degPerPx, 0.15 * range));
+        // room for labels above the highest summit: about 160 px (of a standard render), at least half a degree
+        double top = maxSky + Math.Max(0.5, Math.Max(160 * scale * _degPerPx, 0.15 * range));
         double bottom = minSky - Math.Max(2, 0.6 * range);
 
         double span = top - bottom;
         double minSpan = Math.Min(_width * 0.18 * _degPerPx, 179);
-        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400) * _degPerPx, 170);
+        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400 * scale) * _degPerPx, 170);
         if (span < minSpan) bottom = top - minSpan;
         if (span > maxSpan) bottom = top - maxSpan;
         bottom = Math.Max(bottom, -89);
@@ -419,6 +414,8 @@ public sealed class PanoramaRenderer
     /// </summary>
     private void DrawRidgeLines(int height, byte[] pixels, float[] depth)
     {
+        // as thick as in a standard render: the edge may be up to `scale` rows above
+        int scale = _request.PixelScale;
         Parallel.For(1, height, y =>
         {
             for (int x = 0; x < _width; x++)
@@ -426,10 +423,15 @@ public sealed class PanoramaRenderer
                 int p = y * _width + x;
                 float d = depth[p];
                 if (float.IsPositiveInfinity(d)) continue;
-                if (!IsFarther(depth[p - _width], d)
-                    && !(x > 0 && IsFarther(depth[p - _width - 1], d))
-                    && !(x < _width - 1 && IsFarther(depth[p - _width + 1], d)))
-                    continue;
+                bool edge = false;
+                for (int k = 1; k <= scale && k <= y && !edge; k++)
+                {
+                    int above = p - k * _width;
+                    edge = IsFarther(depth[above], d)
+                        || (x > 0 && IsFarther(depth[above - 1], d))
+                        || (x < _width - 1 && IsFarther(depth[above + 1], d));
+                }
+                if (!edge) continue;
 
                 double strength = 0.5 * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
                 for (int k = 0; k < 3; k++)

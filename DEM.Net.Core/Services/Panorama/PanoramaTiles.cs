@@ -158,8 +158,11 @@ public sealed class ImageryTile(TileKey key, byte[] rgb, int size)
     public long SizeBytes => Rgb.Length;
 }
 
-/// <summary>Imagery of one panorama: nearest pixel of the tile at the requested zoom.</summary>
-public sealed class ImageryTileSet(IReadOnlyDictionary<TileKey, ImageryTile> tiles, int tileSize) : IPanoramaImagery
+/// <summary>
+/// Imagery of one panorama, from the tile at the requested zoom: nearest pixel, or bilinear (smoother where the
+/// imagery is magnified: the foreground, coarsened views). Bilinear sampling clamps at tile edges.
+/// </summary>
+public sealed class ImageryTileSet(IReadOnlyDictionary<TileKey, ImageryTile> tiles, int tileSize, bool bilinear = false)
 {
     public int Count => tiles.Count;
 
@@ -172,12 +175,33 @@ public sealed class ImageryTileSet(IReadOnlyDictionary<TileKey, ImageryTile> til
         var key = new TileKey(zoom, (int)Math.Clamp(gx / tileSize, 0, world - 1), (int)Math.Clamp(gy / tileSize, 0, world - 1));
         if (!tiles.TryGetValue(key, out var tile))
             return false;
-        int lx = (int)Math.Clamp((gx - (long)key.X * tileSize) * tile.Size / tileSize, 0, tile.Size - 1);
-        int ly = (int)Math.Clamp((gy - (long)key.Y * tileSize) * tile.Size / tileSize, 0, tile.Size - 1);
-        int i = (ly * tile.Size + lx) * 3;
-        r = tile.Rgb[i];
-        g = tile.Rgb[i + 1];
-        b = tile.Rgb[i + 2];
+
+        // position in the tile's own pixels (a provider may serve tiles larger than its nominal size)
+        double scale = (double)tile.Size / tileSize;
+        double lxf = (px - (double)key.X * tileSize) * scale, lyf = (py - (double)key.Y * tileSize) * scale;
+        var rgb = tile.Rgb;
+        if (!bilinear)
+        {
+            int lx = Math.Clamp((int)lxf, 0, tile.Size - 1), ly = Math.Clamp((int)lyf, 0, tile.Size - 1);
+            int i = (ly * tile.Size + lx) * 3;
+            r = rgb[i];
+            g = rgb[i + 1];
+            b = rgb[i + 2];
+            return true;
+        }
+
+        // pixel centres at +0.5
+        double fxy = lxf - 0.5, fyy = lyf - 0.5;
+        int x0 = (int)Math.Floor(fxy), y0 = (int)Math.Floor(fyy);
+        double fx = fxy - x0, fy = fyy - y0;
+        int max = tile.Size - 1;
+        int xa = Math.Clamp(x0, 0, max), xb = Math.Clamp(x0 + 1, 0, max);
+        int ya = Math.Clamp(y0, 0, max), yb = Math.Clamp(y0 + 1, 0, max);
+        int i00 = (ya * tile.Size + xa) * 3, i10 = (ya * tile.Size + xb) * 3, i01 = (yb * tile.Size + xa) * 3, i11 = (yb * tile.Size + xb) * 3;
+        double w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+        r = (byte)(rgb[i00] * w00 + rgb[i10] * w10 + rgb[i01] * w01 + rgb[i11] * w11 + 0.5);
+        g = (byte)(rgb[i00 + 1] * w00 + rgb[i10 + 1] * w10 + rgb[i01 + 1] * w01 + rgb[i11 + 1] * w11 + 0.5);
+        b = (byte)(rgb[i00 + 2] * w00 + rgb[i10 + 2] * w10 + rgb[i01 + 2] * w01 + rgb[i11 + 2] * w11 + 0.5);
         return true;
     }
 }
