@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -287,8 +288,21 @@ public sealed class PanoramaRenderer
     }
 
     /// <summary>
-    /// Elevation angle of the image top and image height: a coarse pass over every 4th column finds the skyline,
-    /// the frame keeps some sky above it (room for labels) and some foreground below it.
+    /// Terrain nearer than this is the foreground at the observer's feet: the frame reaches down to where it stops
+    /// hiding the terrain behind (a valley floor, the far side of a gorge), not below, meters.
+    /// </summary>
+    internal const double ForegroundDistance = 250;
+
+    /// <summary>Image height at most this many times its width (and 2400 px, in a standard render).</summary>
+    internal const double MaxHeightRatio = 1.5;
+    /// <summary>Same, for a compact frame (without <see cref="PanoramaRequest.FullVerticalExtent"/>).</summary>
+    internal const double CompactMaxHeightRatio = 0.75;
+
+    /// <summary>
+    /// Elevation angle of the image top and image height: a coarse pass over some columns finds the skyline, the
+    /// frame keeps some sky above it (room for labels) and some foreground below it. With
+    /// <see cref="PanoramaRequest.FullVerticalExtent"/>, the whole terrain below it, down to the edge of the
+    /// <see cref="ForegroundDistance"/> foreground: everything farther is drawn above that edge.
     /// </summary>
     private (double angleTop, int height) VerticalRange(CancellationToken cancellationToken)
     {
@@ -297,6 +311,7 @@ public sealed class PanoramaRenderer
         var distances = _lod.Distances;
         int columns = (_width + stride - 1) / stride;
         var maxima = new double[columns];
+        var foreground = new double[columns];
 
         int n = distances.Length;
         Parallel.For(0, columns, new ParallelOptions { CancellationToken = cancellationToken }, () => new double[2 * n], (c, _, buffer) =>
@@ -306,14 +321,16 @@ public sealed class PanoramaRenderer
             var vs = buffer.AsSpan(n);
             ColumnPoints(x, us, vs);
             object? hint = null;
-            double maxT = double.NegativeInfinity;
+            double maxT = double.NegativeInfinity, foregroundT = double.NegativeInfinity;
             for (int i = 0; i < n; i += 2)
             {
                 if (!_terrain.TrySample(us[i], vs[i], _lod.TerrainZooms[i], ref hint, out var s)) continue;
                 double t = (Math.Max(0, s.Elevation) - _drop[i] - _eye) / distances[i];
                 if (t > maxT) maxT = t;
+                if (distances[i] <= ForegroundDistance) foregroundT = maxT;
             }
             maxima[c] = maxT;
+            foreground[c] = foregroundT;
             return buffer;
         }, _ => { });
 
@@ -335,10 +352,16 @@ public sealed class PanoramaRenderer
         // room for labels above the highest summit: about 160 px (of a standard render), at least half a degree
         double top = maxSky + Math.Max(0.5, Math.Max(160 * scale * _degPerPx, 0.15 * range));
         double bottom = minSky - Math.Max(2, 0.6 * range);
+        // a valley below the viewpoint: down to its floor, as far as the foreground lets it be seen
+        double lowestForeground = foreground.Where(double.IsFinite).DefaultIfEmpty(double.PositiveInfinity).Min();
+        if (_request.FullVerticalExtent && double.IsFinite(lowestForeground))
+            bottom = Math.Min(bottom, Math.Atan(lowestForeground) * PanoramaGeometry.RadToDeg - 0.5);
 
         double span = top - bottom;
         double minSpan = Math.Min(_width * 0.18 * _degPerPx, 179);
-        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400 * scale) * _degPerPx, 170);
+        // up to taller than wide: a narrow view into a deep valley
+        double heightRatio = _request.FullVerticalExtent ? MaxHeightRatio : CompactMaxHeightRatio;
+        double maxSpan = Math.Min(Math.Min(_width * heightRatio, 2400 * scale) * _degPerPx, 170);
         if (span < minSpan) bottom = top - minSpan;
         if (span > maxSpan) bottom = top - maxSpan;
         bottom = Math.Max(bottom, -89);

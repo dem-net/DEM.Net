@@ -65,6 +65,12 @@ public sealed class PanoramaRequest
     /// </summary>
     public double RidgeLineSensitivity { get; init; } = 0.5;
 
+    /// <summary>
+    /// The frame reaches down to the lowest terrain in sight, such as a valley floor below the viewpoint (the image may
+    /// then be up to 1.5 times as tall as wide). False: a compact strip, a little foreground below the skyline.
+    /// </summary>
+    public bool FullVerticalExtent { get; init; } = true;
+
     /// <summary>Atmospheric refraction coefficient (0.13: standard atmosphere).</summary>
     public double Refraction { get; init; } = 0.13;
 
