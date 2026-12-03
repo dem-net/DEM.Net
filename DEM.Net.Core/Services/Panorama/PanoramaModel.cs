@@ -15,6 +15,8 @@ public sealed class PanoramaRequest
     public const int MinWidth = 400, MaxWidth = 4000;
     /// <summary>Width of a draft render, whatever <see cref="Width"/> is.</summary>
     public const int MaxDraftWidth = 1000;
+    /// <summary>A high quality render has this many times the pixels of <see cref="Width"/>, in each direction.</summary>
+    public const int HighQualityScale = 2;
 
     public double Latitude { get; init; }
     public double Longitude { get; init; }
@@ -36,6 +38,12 @@ public sealed class PanoramaRequest
     /// <summary>Faster, coarser render (smaller image, longer steps, coarser terrain), for interactive changes.</summary>
     public bool Draft { get; init; }
 
+    /// <summary>
+    /// Slower, finer render: the same frame at <see cref="HighQualityScale"/> times the resolution (the result is
+    /// <see cref="RenderWidth"/> wide), finer imagery near the observer, filtered imagery. Not with <see cref="Draft"/>.
+    /// </summary>
+    public bool HighQuality { get; init; }
+
     /// <summary>Terrain colours from imagery tiles instead of the shaded relief palette.</summary>
     public bool Textured => Imagery != null;
 
@@ -44,6 +52,18 @@ public sealed class PanoramaRequest
 
     /// <summary>Imagery detail: 1 = coarse, 2 = medium, 3 = fine.</summary>
     public int ImageryQuality { get; init; } = 2;
+
+    /// <summary>
+    /// Ridge lines, drawn where a surface hides farther terrain or the sky: how dark they are, 0 (none) to 1 (black),
+    /// for the nearest terrain; they fade with the haze.
+    /// </summary>
+    public double RidgeLineStrength { get; init; } = 0.5;
+
+    /// <summary>
+    /// 0 to 1: how small a jump in distance across an edge still draws a ridge line. Higher also outlines the spurs and
+    /// ridges in front of their own slopes, a few hundred meters behind them; lower keeps the main ridges only.
+    /// </summary>
+    public double RidgeLineSensitivity { get; init; } = 0.5;
 
     /// <summary>Atmospheric refraction coefficient (0.13: standard atmosphere).</summary>
     public double Refraction { get; init; } = 0.13;
@@ -59,11 +79,17 @@ public sealed class PanoramaRequest
         if (!(ObserverHeight >= 0 && ObserverHeight <= MaxObserverHeight)) return $"Observer height must be between 0 and {MaxObserverHeight} m.";
         if (Width < MinWidth || Width > MaxWidth) return $"Width must be between {MinWidth} and {MaxWidth} pixels.";
         if (ImageryQuality < 1 || ImageryQuality > 3) return "Imagery quality must be 1, 2 or 3.";
+        if (Draft && HighQuality) return "A render cannot be both draft and high quality.";
+        if (!(RidgeLineStrength >= 0 && RidgeLineStrength <= 1)) return "Ridge line strength must be between 0 and 1.";
+        if (!(RidgeLineSensitivity >= 0 && RidgeLineSensitivity <= 1)) return "Ridge line sensitivity must be between 0 and 1.";
         return null;
     }
 
     /// <summary>Width actually rendered.</summary>
-    public int RenderWidth => Draft ? Math.Min(Width, MaxDraftWidth) : Width;
+    public int RenderWidth => Draft ? Math.Min(Width, MaxDraftWidth) : HighQuality ? Width * HighQualityScale : Width;
+
+    /// <summary>Image pixels per pixel of a standard render of the same frame.</summary>
+    internal int PixelScale => HighQuality ? HighQualityScale : 1;
 }
 
 /// <summary>A summit, or a named place, to place on the panorama.</summary>

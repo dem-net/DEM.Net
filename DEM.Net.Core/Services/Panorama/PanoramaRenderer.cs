@@ -32,12 +32,6 @@ public interface IPanoramaTerrain
     bool TrySample(double u, double v, int zoom, ref object? hint, out TerrainSample sample) => TrySample(u, v, zoom, out sample);
 }
 
-/// <summary>Imagery colour lookup, same coordinates as <see cref="IPanoramaTerrain"/>.</summary>
-public interface IPanoramaImagery
-{
-    bool TrySample(double u, double v, int zoom, out byte r, out byte g, out byte b);
-}
-
 /// <summary>
 /// Floating horizon renderer. Each image column is one azimuth: the ray is marched outward and a sample is drawn
 /// when it rises above everything nearer, filling the rows between the previous horizon and its own elevation
@@ -58,7 +52,7 @@ public sealed class PanoramaRenderer
     private readonly PanoramaRequest _request;
     private readonly PanoramaLod _lod;
     private readonly IPanoramaTerrain _terrain;
-    private readonly IPanoramaImagery? _imagery;
+    private readonly ImageryTileSet? _imagery;
     private readonly float _eye;
 
     private readonly int _width;
@@ -68,7 +62,7 @@ public sealed class PanoramaRenderer
     private readonly double[] _sinD, _cosD, _drop;
     private readonly double[] _sinAz, _cosAz;
 
-    public PanoramaRenderer(PanoramaRequest request, PanoramaLod lod, IPanoramaTerrain terrain, IPanoramaImagery? imagery, float eyeElevation)
+    public PanoramaRenderer(PanoramaRequest request, PanoramaLod lod, IPanoramaTerrain terrain, ImageryTileSet? imagery, float eyeElevation)
     {
         _request = request;
         _lod = lod;
@@ -298,7 +292,8 @@ public sealed class PanoramaRenderer
     /// </summary>
     private (double angleTop, int height) VerticalRange(CancellationToken cancellationToken)
     {
-        int stride = Math.Max(1, _width / 400);
+        int scale = _request.PixelScale;
+        int stride = Math.Max(1, _width / (400 * scale));
         var distances = _lod.Distances;
         int columns = (_width + stride - 1) / stride;
         var maxima = new double[columns];
@@ -337,13 +332,13 @@ public sealed class PanoramaRenderer
         }
 
         double range = maxSky - minSky;
-        // room for labels above the highest summit: about 160 px, at least half a degree
-        double top = maxSky + Math.Max(0.5, Math.Max(160 * _degPerPx, 0.15 * range));
+        // room for labels above the highest summit: about 160 px (of a standard render), at least half a degree
+        double top = maxSky + Math.Max(0.5, Math.Max(160 * scale * _degPerPx, 0.15 * range));
         double bottom = minSky - Math.Max(2, 0.6 * range);
 
         double span = top - bottom;
         double minSpan = Math.Min(_width * 0.18 * _degPerPx, 179);
-        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400) * _degPerPx, 170);
+        double maxSpan = Math.Min(Math.Min(_width * 0.75, 2400 * scale) * _degPerPx, 170);
         if (span < minSpan) bottom = top - minSpan;
         if (span > maxSpan) bottom = top - maxSpan;
         bottom = Math.Max(bottom, -89);
@@ -414,11 +409,20 @@ public sealed class PanoramaRenderer
     }
 
     /// <summary>
-    /// Darkens the top edge of every surface that hides farther terrain (or the sky): the skyline and the ridges in
-    /// front of other ridges, fading with the distance like the terrain.
+    /// Darkens the top edge of every surface that hides farther terrain (or the sky): the skyline, the ridges in front
+    /// of other ridges or of their own slopes, fading with the distance like the terrain. Edges running steeply down
+    /// the image need no side test: the depth never decreases up a column (farther terrain is drawn above nearer), so
+    /// when a side neighbour is farther, the diagonal one above it is too.
     /// </summary>
     private void DrawRidgeLines(int height, byte[] pixels, float[] depth)
     {
+        if (_request.RidgeLineStrength <= 0) return;
+        var (ratio, offset) = RidgeThreshold(_request.RidgeLineSensitivity);
+        bool Farther(float other, float d) => other > d * ratio + offset;
+        // as thick as in a standard render: the farther terrain may be up to `scale` rows above
+        int scale = _request.PixelScale;
+        double strength = _request.RidgeLineStrength;
+
         Parallel.For(1, height, y =>
         {
             for (int x = 0; x < _width; x++)
@@ -426,19 +430,35 @@ public sealed class PanoramaRenderer
                 int p = y * _width + x;
                 float d = depth[p];
                 if (float.IsPositiveInfinity(d)) continue;
-                if (!IsFarther(depth[p - _width], d)
-                    && !(x > 0 && IsFarther(depth[p - _width - 1], d))
-                    && !(x < _width - 1 && IsFarther(depth[p - _width + 1], d)))
-                    continue;
+                bool edge = false;
+                for (int k = 1; k <= scale && k <= y && !edge; k++)
+                {
+                    int above = p - k * _width;
+                    edge = Farther(depth[above], d)
+                        || (x > 0 && Farther(depth[above - 1], d))
+                        || (x < _width - 1 && Farther(depth[above + 1], d));
+                }
+                if (!edge) continue;
 
-                double strength = 0.5 * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
-                for (int k = 0; k < 3; k++)
-                    pixels[p * 3 + k] = (byte)(pixels[p * 3 + k] * (1 - strength));
+                double f = strength * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
+                for (int c = 0; c < 3; c++)
+                    pixels[p * 3 + c] = (byte)(pixels[p * 3 + c] * (1 - f));
             }
         });
     }
 
-    private static bool IsFarther(float above, float d) => above > d * 1.12f + 150f;
+    /// <summary>
+    /// A neighbour is farther across an edge when its distance exceeds d × ratio + offset (meters). Sensitivity 0.5 is
+    /// 1.12 d + 150 m; 1 draws a line in front of terrain only 3 % (and 20 m) behind; 0 needs 30 % (and 400 m).
+    /// </summary>
+    internal static (float ratio, float offset) RidgeThreshold(double sensitivity)
+    {
+        double t;
+        (double ratio, double offset) lo, hi;
+        if (sensitivity <= 0.5) { t = sensitivity / 0.5; lo = (1.30, 400); hi = (1.12, 150); }
+        else { t = (sensitivity - 0.5) / 0.5; lo = (1.12, 150); hi = (1.03, 20); }
+        return ((float)(lo.ratio + (hi.ratio - lo.ratio) * t), (float)(lo.offset + (hi.offset - lo.offset) * t));
+    }
 
     /// <summary>
     /// Places the summits inside the frame and tests their visibility against the depth buffer: a summit is visible

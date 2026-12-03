@@ -28,6 +28,12 @@ public sealed class PanoramaLod
 
     public double DegreesPerPixel { get; }
 
+    /// <summary>
+    /// Within this distance a high quality render keeps its imagery detail when the view needs too many tiles, meters:
+    /// the foreground is where the imagery is seen closest.
+    /// </summary>
+    public const double HighQualityNearField = 3000;
+
     public PanoramaLod(PanoramaRequest request)
     {
         int width = request.RenderWidth;
@@ -35,9 +41,11 @@ public sealed class PanoramaLod
         double radPerPx = DegreesPerPixel * PanoramaGeometry.DegToRad;
         double coarse = request.Draft ? 2 : 1;
 
-        double stepRatio = Math.Clamp(radPerPx * coarse, 0.0006, 0.006);
+        double stepRatio = Math.Clamp(radPerPx * coarse, 0.0006 / request.PixelScale, 0.006);
         double minStep = 2 * coarse;
-        double terrainRatio = radPerPx * 1.5 * coarse;
+        // a high quality render keeps the terrain of a standard one: four times the tiles otherwise, for ridges that
+        // bilinear sampling already draws smooth
+        double terrainRatio = radPerPx * request.PixelScale * 1.5 * coarse;
         double lat = request.Latitude;
         double maxDistance = request.MaxDistanceKm * 1000d;
 
@@ -55,21 +63,27 @@ public sealed class PanoramaLod
             ImageryTileSize = provider.TileSize;
             double quality = request.ImageryQuality switch { 1 => 2.0, 3 => 0.7, _ => 1.2 };
             double imageryRatio = radPerPx * quality * coarse;
+            // the foreground: finest pixel and zoom
+            double minPixel = request.HighQuality ? 0.25 : 0.5;
+            int maxZoom = Math.Min(provider.MaxZoom, request.HighQuality ? 19 : 18);
             ImageryZooms = new int[Distances.Length];
             for (int i = 0; i < Distances.Length; i++)
             {
-                double pixel = Math.Max(0.5, Distances[i] * imageryRatio);
-                ImageryZooms[i] = PanoramaGeometry.ZoomForPixelSize(pixel, lat, provider.TileSize, 1, Math.Min(provider.MaxZoom, 18));
+                double pixel = Math.Max(minPixel, Distances[i] * imageryRatio);
+                ImageryZooms[i] = PanoramaGeometry.ZoomForPixelSize(pixel, lat, provider.TileSize, 1, maxZoom);
             }
         }
     }
 
-    /// <summary>One zoom level less imagery detail everywhere (when a view needs too many tiles).</summary>
-    public void CoarsenImagery()
+    /// <summary>One zoom level less imagery detail beyond <paramref name="fromDistance"/> (when a view needs too many tiles).</summary>
+    public void CoarsenImagery(double fromDistance = 0)
     {
         if (ImageryZooms == null) return;
         for (int i = 0; i < ImageryZooms.Length; i++)
-            ImageryZooms[i] = Math.Max(1, ImageryZooms[i] - 1);
+        {
+            if (Distances[i] >= fromDistance)
+                ImageryZooms[i] = Math.Max(1, ImageryZooms[i] - 1);
+        }
     }
 
     private static int TerrainZoom(double distance, double ratio, double lat)

@@ -281,6 +281,120 @@ public class PanoramaTests
         Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, MaxDistanceKm = 250 }.Validate());
         Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Width = 5000 }.Validate());
         Assert.Equal(PanoramaRequest.MaxDraftWidth, new PanoramaRequest { Width = 3000, Draft = true }.RenderWidth);
+        Assert.Equal(8000, new PanoramaRequest { Width = 4000, HighQuality = true }.RenderWidth);
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Draft = true, HighQuality = true }.Validate());
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, RidgeLineStrength = 1.5 }.Validate());
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, RidgeLineSensitivity = -0.1 }.Validate());
+    }
+
+    [Fact(DisplayName = "Ridge lines: today's threshold at sensitivity 0.5, more lines when higher, none at strength 0")]
+    public void RidgeLines()
+    {
+        Assert.Equal((1.12f, 150f), PanoramaRenderer.RidgeThreshold(0.5));
+        Assert.True(PanoramaRenderer.RidgeThreshold(1).ratio < PanoramaRenderer.RidgeThreshold(0.5).ratio);
+        Assert.True(PanoramaRenderer.RidgeThreshold(0).offset > PanoramaRenderer.RidgeThreshold(0.5).offset);
+
+        // a spur 10 km away in front of its mountain 600 m behind: too close for the default threshold (11 350 m)
+        var spur = At(0, 10);
+        var mountain = At(0, 10.6);
+        var terrain = new ConeTerrain((spur.lat, spur.lon, 1400, 900), (mountain.lat, mountain.lon, 2200, 4000));
+        byte[] Render(double strength, double sensitivity)
+        {
+            var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 0, Fov = 40, Width = 800, MaxDistanceKm = 30,
+                RidgeLineStrength = strength, RidgeLineSensitivity = sensitivity };
+            return new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502).Render().Pixels;
+        }
+
+        var none = Render(0, 0.5);
+        int Lines(byte[] pixels) => Enumerable.Range(0, none.Length).Count(i => pixels[i] != none[i]);
+        int normal = Lines(Render(0.5, 0.5)), sensitive = Lines(Render(0.5, 1));
+        Assert.True(normal > 0); // the skyline
+        Assert.True(sensitive > normal + 100, $"{normal} -> {sensitive}");
+    }
+
+    private static Core.Imagery.ImageryProvider TestImagery(int maxZoom = 19) => new() { Name = "test", TileSize = 256, MaxZoom = maxZoom };
+
+    [Fact(DisplayName = "High quality: finer steps and imagery, the terrain of a standard render")]
+    public void HighQualityLod()
+    {
+        var standard = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Fov = 60, Width = 1600, MaxDistanceKm = 100, Imagery = TestImagery() };
+        var high = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Fov = 60, Width = 1600, MaxDistanceKm = 100, Imagery = TestImagery(), HighQuality = true };
+        var s = new PanoramaLod(standard);
+        var h = new PanoramaLod(high);
+
+        Assert.True(h.Distances.Length > 1.5 * s.Distances.Length);
+        Assert.Equal(s.DegreesPerPixel / 2, h.DegreesPerPixel, 12);
+        // same terrain zoom at every distance
+        for (int i = 0; i < h.Distances.Length; i += 50)
+            Assert.Equal(s.TerrainZoomAt(h.Distances[i]), h.TerrainZooms[i]);
+        // the foreground one zoom further, the rest one zoom finer
+        Assert.Equal(18, s.ImageryZooms![0]);
+        Assert.Equal(19, h.ImageryZooms![0]);
+        int Imagery(PanoramaLod lod, double d) => lod.ImageryZooms![Array.FindIndex(lod.Distances, x => x >= d)];
+        Assert.Equal(Imagery(s, 20_000) + 1, Imagery(h, 20_000));
+        // a provider's own maximum still applies
+        Assert.Equal(17, new PanoramaLod(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Imagery = TestImagery(17), HighQuality = true }).ImageryZooms![0]);
+    }
+
+    [Fact(DisplayName = "Coarsening imagery from a distance keeps the foreground")]
+    public void CoarsenFromDistance()
+    {
+        var lod = new PanoramaLod(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Fov = 60, MaxDistanceKm = 50, Imagery = TestImagery(), HighQuality = true });
+        int[] before = [.. lod.ImageryZooms!];
+        lod.CoarsenImagery(PanoramaLod.HighQualityNearField);
+        for (int i = 0; i < before.Length; i++)
+            Assert.Equal(lod.Distances[i] < PanoramaLod.HighQualityNearField ? before[i] : Math.Max(1, before[i] - 1), lod.ImageryZooms![i]);
+    }
+
+    [Fact(DisplayName = "Imagery: nearest pixel, or bilinear between pixel centres")]
+    public void ImagerySampling()
+    {
+        const int size = 4, z = 10;
+        // columns 0, 1 black, columns 2, 3 white
+        var rgb = new byte[size * size * 3];
+        for (int y = 0; y < size; y++)
+            for (int x = 2; x < size; x++)
+                rgb[(y * size + x) * 3] = rgb[(y * size + x) * 3 + 1] = rgb[(y * size + x) * 3 + 2] = 200;
+        var tile = new ImageryTile(new TileKey(z, 10, 20), rgb, size);
+        var tiles = new Dictionary<TileKey, ImageryTile> { [tile.Key] = tile };
+        double world = (1L << z) * (double)size;
+        // on the boundary between columns 1 and 2, row 1
+        double u = (10 * size + 2) / world, v = (20 * size + 1.5) / world;
+
+        Assert.True(new ImageryTileSet(tiles, size).TrySample(u, v, z, out byte r, out _, out _));
+        Assert.Equal(200, r);
+        Assert.True(new ImageryTileSet(tiles, size, bilinear: true).TrySample(u, v, z, out r, out _, out _));
+        Assert.Equal(100, r);
+        // pixel centre: the pixel itself
+        Assert.True(new ImageryTileSet(tiles, size, bilinear: true).TrySample((10 * size + 0.5) / world, v, z, out r, out _, out _));
+        Assert.Equal(0, r);
+    }
+
+    [Fact(DisplayName = "High quality: the same frame at twice the resolution")]
+    public void HighQualityFrame()
+    {
+        var big = At(0, 20);
+        var hidden = At(0, 40);
+        var terrain = new ConeTerrain((big.lat, big.lon, 3000, 8000), (hidden.lat, hidden.lon, 1500, 6000));
+        PeakCandidate[] candidates = [new("Big", big.lat, big.lon, 3500), new("Hidden", hidden.lat, hidden.lon, 2000)];
+
+        PanoramaRenderer.Output Render(bool high, out List<PanoramaPeak> peaks)
+        {
+            var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 10, Fov = 90, Width = 900, MaxDistanceKm = 60, HighQuality = high };
+            var renderer = new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502);
+            var output = renderer.Render();
+            peaks = renderer.PlacePeaks(candidates, output);
+            return output;
+        }
+
+        var s = Render(false, out var sPeaks);
+        var h = Render(true, out var hPeaks);
+        Assert.Equal(2 * s.Projection.Width, h.Projection.Width);
+        Assert.InRange(h.Projection.Height, 2 * s.Projection.Height - 2, 2 * s.Projection.Height + 2);
+        Assert.Equal(s.Projection.AngleTop, h.Projection.AngleTop, 1);
+        Assert.Equal(2 * sPeaks.Single(p => p.Name == "Big").X, hPeaks.Single(p => p.Name == "Big").X, 1);
+        Assert.True(hPeaks.Single(p => p.Name == "Big").Visible);
+        Assert.False(hPeaks.Single(p => p.Name == "Hidden").Visible);
     }
 }
 
@@ -291,11 +405,12 @@ public class PanoramaRenderTests(DemNetFixture fixture) : IClassFixture<DemNetFi
     private readonly PanoramaService _panorama = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<PanoramaService>(fixture.ServiceProvider);
 
     [Theory(DisplayName = "Mont Blanc seen from Le Brévent")]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async System.Threading.Tasks.Task MontBlancFromBrevent(bool draft)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async System.Threading.Tasks.Task MontBlancFromBrevent(bool draft, bool highQuality)
     {
-        var request = new PanoramaRequest { Latitude = 45.9339, Longitude = 6.8378, Azimuth = 140, Fov = 100, MaxDistanceKm = 100, Draft = draft };
+        var request = new PanoramaRequest { Latitude = 45.9339, Longitude = 6.8378, Azimuth = 140, Fov = 100, MaxDistanceKm = 100, Draft = draft, HighQuality = highQuality };
         IReadOnlyList<PeakCandidate> candidates =
         [
             new("Mont Blanc", 45.83265, 6.86517, 4807),
@@ -306,13 +421,13 @@ public class PanoramaRenderTests(DemNetFixture fixture) : IClassFixture<DemNetFi
         ];
 
         var result = await _panorama.RenderAsync(request, _ => candidates);
-        string file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"panorama-brevent{(draft ? "-draft" : "")}.jpg");
+        string file = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"panorama-brevent{(draft ? "-draft" : highQuality ? "-hq" : "")}.jpg");
         await System.IO.File.WriteAllBytesAsync(file, result.Image);
 
         Assert.InRange(result.GroundElevation, 2500, 2540); // Le Brévent, 2525 m
         Assert.True(result.Peaks.Single(p => p.Name == "Mont Blanc").Visible);
         Assert.True(result.Peaks.Single(p => p.Name == "Aiguille du Midi").Visible);
-        Assert.Equal(draft ? PanoramaRequest.MaxDraftWidth : request.Width, result.Projection.Width);
+        Assert.Equal(request.RenderWidth, result.Projection.Width);
     }
 
     [Fact(DisplayName = "Pic du Midi de Bigorre seen from its foot, over its own slope")]

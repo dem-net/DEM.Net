@@ -35,6 +35,9 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
     /// <summary>Imagery tiles one panorama may read; the imagery gets coarser until it fits.</summary>
     public static int MaxImageryTiles { get; set; } = 600;
 
+    /// <summary>Same, for a <see cref="PanoramaRequest.HighQuality"/> render (twice as fine imagery: about four times the tiles).</summary>
+    public static int MaxHighQualityImageryTiles { get; set; } = 1200;
+
     private static readonly TimeSpan TileCacheDuration = TimeSpan.FromMinutes(30);
     private const int MaxTerrainDownloads = 4;
 
@@ -80,7 +83,7 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         var encoding = Task.Run(() =>
         {
             var encodeWatch = Stopwatch.StartNew();
-            byte[] bytes = Encode(output.Pixels, output.Projection.Width, output.Projection.Height, request.Draft);
+            byte[] bytes = Encode(output.Pixels, output.Projection.Width, output.Projection.Height, request);
             timings.EncodeMs = encodeWatch.ElapsedMilliseconds;
             return bytes;
         }, cancellationToken);
@@ -89,9 +92,9 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         timings.PeaksMs = sw.ElapsedMilliseconds;
         byte[] image = await encoding.ConfigureAwait(false);
 
-        _logger.LogInformation("Panorama {Width}x{Height} at {Lat:F5},{Lon:F5} az {Azimuth:F1} fov {Fov:F0} to {Distance:F0} km{Draft}: {Timings}",
+        _logger.LogInformation("Panorama {Width}x{Height} at {Lat:F5},{Lon:F5} az {Azimuth:F1} fov {Fov:F0} to {Distance:F0} km{Quality}: {Timings}",
             output.Projection.Width, output.Projection.Height, request.Latitude, request.Longitude, request.Azimuth, request.Fov,
-            request.MaxDistanceKm, request.Draft ? " (draft)" : "", timings);
+            request.MaxDistanceKm, request.Draft ? " (draft)" : request.HighQuality ? " (high quality)" : "", timings);
 
         return new PanoramaResult
         {
@@ -107,11 +110,11 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         };
     }
 
-    private static byte[] Encode(byte[] rgb, int width, int height, bool draft)
+    private static byte[] Encode(byte[] rgb, int width, int height, PanoramaRequest request)
     {
         using var image = Image.LoadPixelData<Rgb24>(rgb, width, height);
         using var ms = new MemoryStream();
-        image.SaveAsJpeg(ms, new JpegEncoder { Quality = draft ? 75 : 88 });
+        image.SaveAsJpeg(ms, new JpegEncoder { Quality = request.Draft ? 75 : request.HighQuality ? 93 : 88 });
         return ms.ToArray();
     }
 
@@ -174,14 +177,17 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
     private async Task<ImageryTileSet?> LoadImageryAsync(PanoramaRequest request, PanoramaLod lod, CancellationToken cancellationToken)
     {
         var provider = request.Imagery!;
+        int maxTiles = request.HighQuality ? MaxHighQualityImageryTiles : MaxImageryTiles;
         HashSet<TileKey> keys = PanoramaTileEnumerator.Tiles(request, lod.Distances, lod.ImageryZooms!, provider.TileSize);
-        for (int attempt = 0; keys.Count > MaxImageryTiles && attempt < 4; attempt++)
+        // high quality: the foreground keeps its detail for the first attempts, the distance gets coarser
+        int attempts = request.HighQuality ? 6 : 4;
+        for (int attempt = 0; keys.Count > maxTiles && attempt < attempts; attempt++)
         {
-            lod.CoarsenImagery();
+            lod.CoarsenImagery(request.HighQuality && attempt < 4 ? PanoramaLod.HighQualityNearField : 0);
             keys = PanoramaTileEnumerator.Tiles(request, lod.Distances, lod.ImageryZooms!, provider.TileSize);
         }
-        if (keys.Count > MaxImageryTiles)
-            throw new PanoramaTooLargeException($"This view needs {keys.Count} imagery tiles (maximum {MaxImageryTiles}): reduce the distance, the field of view or the imagery quality.");
+        if (keys.Count > maxTiles)
+            throw new PanoramaTooLargeException($"This view needs {keys.Count} imagery tiles (maximum {maxTiles}): reduce the distance, the field of view or the imagery quality.");
 
         var tiles = new ConcurrentDictionary<TileKey, ImageryTile>();
         int failed = 0;
@@ -196,7 +202,7 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
 
         if (failed > 0)
             _logger.LogWarning("Panorama: {Failed}/{Count} {Provider} tiles missing, shaded relief used there", failed, keys.Count, provider.Name);
-        return new ImageryTileSet(tiles, provider.TileSize);
+        return new ImageryTileSet(tiles, provider.TileSize, bilinear: request.HighQuality);
     }
 
     private async Task<ImageryTile?> GetImageryTileAsync(ImageryProvider provider, TileKey key, CancellationToken cancellationToken)
@@ -213,7 +219,12 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.BadRequest && provider.FallbackProvider is { } fallback)
         {
             try { bytes = await FetchImageryAsync(fallback, key, cancellationToken).ConfigureAwait(false); }
-            catch (HttpRequestException) { return null; }
+            // InvalidOperationException: the fallback needs a token that is not configured
+            catch (Exception fallbackEx) when (fallbackEx is HttpRequestException or InvalidOperationException)
+            {
+                _logger.LogDebug(fallbackEx, "Panorama: imagery tile {Key} unavailable from {Provider} and its fallback", key, provider.Name);
+                return null;
+            }
         }
         catch (HttpRequestException ex)
         {
