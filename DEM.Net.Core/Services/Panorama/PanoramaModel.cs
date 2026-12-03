@@ -53,6 +53,18 @@ public sealed class PanoramaRequest
     /// <summary>Imagery detail: 1 = coarse, 2 = medium, 3 = fine.</summary>
     public int ImageryQuality { get; init; } = 2;
 
+    /// <summary>
+    /// Ridge lines, drawn where a surface hides farther terrain or the sky: how dark they are, 0 (none) to 1 (black),
+    /// for the nearest terrain; they fade with the haze.
+    /// </summary>
+    public double RidgeLineStrength { get; init; } = 0.5;
+
+    /// <summary>
+    /// 0 to 1: how small a jump in distance across an edge still draws a ridge line. Higher also outlines the spurs and
+    /// ridges in front of their own slopes, a few hundred meters behind them; lower keeps the main ridges only.
+    /// </summary>
+    public double RidgeLineSensitivity { get; init; } = 0.5;
+
     /// <summary>Atmospheric refraction coefficient (0.13: standard atmosphere).</summary>
     public double Refraction { get; init; } = 0.13;
 
@@ -68,6 +80,8 @@ public sealed class PanoramaRequest
         if (Width < MinWidth || Width > MaxWidth) return $"Width must be between {MinWidth} and {MaxWidth} pixels.";
         if (ImageryQuality < 1 || ImageryQuality > 3) return "Imagery quality must be 1, 2 or 3.";
         if (Draft && HighQuality) return "A render cannot be both draft and high quality.";
+        if (!(RidgeLineStrength >= 0 && RidgeLineStrength <= 1)) return "Ridge line strength must be between 0 and 1.";
+        if (!(RidgeLineSensitivity >= 0 && RidgeLineSensitivity <= 1)) return "Ridge line sensitivity must be between 0 and 1.";
         return null;
     }
 

@@ -283,6 +283,33 @@ public class PanoramaTests
         Assert.Equal(PanoramaRequest.MaxDraftWidth, new PanoramaRequest { Width = 3000, Draft = true }.RenderWidth);
         Assert.Equal(8000, new PanoramaRequest { Width = 4000, HighQuality = true }.RenderWidth);
         Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Draft = true, HighQuality = true }.Validate());
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, RidgeLineStrength = 1.5 }.Validate());
+        Assert.NotNull(new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, RidgeLineSensitivity = -0.1 }.Validate());
+    }
+
+    [Fact(DisplayName = "Ridge lines: today's threshold at sensitivity 0.5, more lines when higher, none at strength 0")]
+    public void RidgeLines()
+    {
+        Assert.Equal((1.12f, 150f), PanoramaRenderer.RidgeThreshold(0.5));
+        Assert.True(PanoramaRenderer.RidgeThreshold(1).ratio < PanoramaRenderer.RidgeThreshold(0.5).ratio);
+        Assert.True(PanoramaRenderer.RidgeThreshold(0).offset > PanoramaRenderer.RidgeThreshold(0.5).offset);
+
+        // a spur 10 km away in front of its mountain 600 m behind: too close for the default threshold (11 350 m)
+        var spur = At(0, 10);
+        var mountain = At(0, 10.6);
+        var terrain = new ConeTerrain((spur.lat, spur.lon, 1400, 900), (mountain.lat, mountain.lon, 2200, 4000));
+        byte[] Render(double strength, double sensitivity)
+        {
+            var request = new PanoramaRequest { Latitude = Lat0, Longitude = Lon0, Azimuth = 0, Fov = 40, Width = 800, MaxDistanceKm = 30,
+                RidgeLineStrength = strength, RidgeLineSensitivity = sensitivity };
+            return new PanoramaRenderer(request, new PanoramaLod(request), terrain, null, 502).Render().Pixels;
+        }
+
+        var none = Render(0, 0.5);
+        int Lines(byte[] pixels) => Enumerable.Range(0, none.Length).Count(i => pixels[i] != none[i]);
+        int normal = Lines(Render(0.5, 0.5)), sensitive = Lines(Render(0.5, 1));
+        Assert.True(normal > 0); // the skyline
+        Assert.True(sensitive > normal + 100, $"{normal} -> {sensitive}");
     }
 
     private static Core.Imagery.ImageryProvider TestImagery(int maxZoom = 19) => new() { Name = "test", TileSize = 256, MaxZoom = maxZoom };

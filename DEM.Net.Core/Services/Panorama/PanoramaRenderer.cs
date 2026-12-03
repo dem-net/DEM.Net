@@ -409,13 +409,20 @@ public sealed class PanoramaRenderer
     }
 
     /// <summary>
-    /// Darkens the top edge of every surface that hides farther terrain (or the sky): the skyline and the ridges in
-    /// front of other ridges, fading with the distance like the terrain.
+    /// Darkens the top edge of every surface that hides farther terrain (or the sky): the skyline, the ridges in front
+    /// of other ridges or of their own slopes, fading with the distance like the terrain. Edges running steeply down
+    /// the image need no side test: the depth never decreases up a column (farther terrain is drawn above nearer), so
+    /// when a side neighbour is farther, the diagonal one above it is too.
     /// </summary>
     private void DrawRidgeLines(int height, byte[] pixels, float[] depth)
     {
-        // as thick as in a standard render: the edge may be up to `scale` rows above
+        if (_request.RidgeLineStrength <= 0) return;
+        var (ratio, offset) = RidgeThreshold(_request.RidgeLineSensitivity);
+        bool Farther(float other, float d) => other > d * ratio + offset;
+        // as thick as in a standard render: the farther terrain may be up to `scale` rows above
         int scale = _request.PixelScale;
+        double strength = _request.RidgeLineStrength;
+
         Parallel.For(1, height, y =>
         {
             for (int x = 0; x < _width; x++)
@@ -427,20 +434,31 @@ public sealed class PanoramaRenderer
                 for (int k = 1; k <= scale && k <= y && !edge; k++)
                 {
                     int above = p - k * _width;
-                    edge = IsFarther(depth[above], d)
-                        || (x > 0 && IsFarther(depth[above - 1], d))
-                        || (x < _width - 1 && IsFarther(depth[above + 1], d));
+                    edge = Farther(depth[above], d)
+                        || (x > 0 && Farther(depth[above - 1], d))
+                        || (x < _width - 1 && Farther(depth[above + 1], d));
                 }
                 if (!edge) continue;
 
-                double strength = 0.5 * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
-                for (int k = 0; k < 3; k++)
-                    pixels[p * 3 + k] = (byte)(pixels[p * 3 + k] * (1 - strength));
+                double f = strength * (1 - 0.7 * (1 - Math.Exp(-d / HazeDistance)));
+                for (int c = 0; c < 3; c++)
+                    pixels[p * 3 + c] = (byte)(pixels[p * 3 + c] * (1 - f));
             }
         });
     }
 
-    private static bool IsFarther(float above, float d) => above > d * 1.12f + 150f;
+    /// <summary>
+    /// A neighbour is farther across an edge when its distance exceeds d × ratio + offset (meters). Sensitivity 0.5 is
+    /// 1.12 d + 150 m; 1 draws a line in front of terrain only 3 % (and 20 m) behind; 0 needs 30 % (and 400 m).
+    /// </summary>
+    internal static (float ratio, float offset) RidgeThreshold(double sensitivity)
+    {
+        double t;
+        (double ratio, double offset) lo, hi;
+        if (sensitivity <= 0.5) { t = sensitivity / 0.5; lo = (1.30, 400); hi = (1.12, 150); }
+        else { t = (sensitivity - 0.5) / 0.5; lo = (1.12, 150); hi = (1.03, 20); }
+        return ((float)(lo.ratio + (hi.ratio - lo.ratio) * t), (float)(lo.offset + (hi.offset - lo.offset) * t));
+    }
 
     /// <summary>
     /// Places the summits inside the frame and tests their visibility against the depth buffer: a summit is visible
