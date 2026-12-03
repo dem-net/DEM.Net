@@ -74,6 +74,20 @@ public sealed class PanoramaRequest
     /// <summary>Atmospheric refraction coefficient (0.13: standard atmosphere).</summary>
     public double Refraction { get; init; } = 0.13;
 
+    public const double BuildingsDistanceMinKm = 0.5, BuildingsDistanceMaxKm = 15;
+
+    /// <summary>
+    /// Draws the 3D buildings given to <see cref="PanoramaService.RenderAsync"/>, out to
+    /// <see cref="BuildingsMaxDistanceKm"/>.
+    /// </summary>
+    public bool Buildings { get; init; }
+
+    /// <summary>How far buildings are drawn, km (and no farther than <see cref="MaxDistanceKm"/>).</summary>
+    public double BuildingsMaxDistanceKm { get; init; } = 5;
+
+    /// <summary>Distance within which buildings are drawn, meters.</summary>
+    public double BuildingsMaxDistance => Math.Min(BuildingsMaxDistanceKm, MaxDistanceKm) * 1000d;
+
     /// <summary>Returns an error message, or null when the request is valid.</summary>
     public string? Validate()
     {
@@ -88,6 +102,8 @@ public sealed class PanoramaRequest
         if (Draft && HighQuality) return "A render cannot be both draft and high quality.";
         if (!(RidgeLineStrength >= 0 && RidgeLineStrength <= 1)) return "Ridge line strength must be between 0 and 1.";
         if (!(RidgeLineSensitivity >= 0 && RidgeLineSensitivity <= 1)) return "Ridge line sensitivity must be between 0 and 1.";
+        if (!(BuildingsMaxDistanceKm >= BuildingsDistanceMinKm && BuildingsMaxDistanceKm <= BuildingsDistanceMaxKm))
+            return $"Buildings distance must be between {BuildingsDistanceMinKm} and {BuildingsDistanceMaxKm} km.";
         return null;
     }
 
@@ -103,6 +119,32 @@ public sealed class PanoramaRequest
 /// <param name="Kind">What it is, as the caller names it ("peak", "volcano", "city", "town"); carried to <see cref="PanoramaPeak.Kind"/></param>
 /// <param name="Population">For places, when known</param>
 public readonly record struct PeakCandidate(string Name, double Latitude, double Longitude, float? Elevation, string? Kind = null, long? Population = null);
+
+/// <summary>
+/// A building to draw: a triangle mesh in geographic coordinates, its heights measured from its own ground. The
+/// renderer seats it on the panorama terrain, at the lowest terrain under its vertices (walls reaching the ground
+/// then stay in contact with it on a slope, buried uphill).
+/// </summary>
+public sealed class PanoramaBuilding
+{
+    /// <summary>Vertex latitudes, degrees.</summary>
+    public double[] Latitudes { get; init; } = [];
+
+    /// <summary>Vertex longitudes, degrees.</summary>
+    public double[] Longitudes { get; init; } = [];
+
+    /// <summary>Vertex heights above the building's ground, meters.</summary>
+    public float[] Heights { get; init; } = [];
+
+    /// <summary>Triangles, three vertex indices each.</summary>
+    public int[] Indices { get; init; } = [];
+
+    /// <summary>
+    /// Vertex colours, 0xRRGGBB; a triangle takes its first vertex's colour. Null for the default colours: light
+    /// walls, grey flat roofs, tiled pitched roofs.
+    /// </summary>
+    public uint[]? Colors { get; init; }
+}
 
 /// <summary>A summit, or a named place, inside the panorama frame.</summary>
 public sealed class PanoramaPeak
@@ -201,5 +243,13 @@ public sealed class PanoramaTimings
     public int TerrainTiles { get; set; }
     public int ImageryTiles { get; set; }
 
-    public override string ToString() => $"tiles {TilesMs} ms ({TerrainTiles} terrain, {ImageryTiles} imagery), render {RenderMs} ms, peaks {PeaksMs} ms, encode {EncodeMs} ms (alongside)";
+    /// <summary>Finding the buildings (alongside the tiles).</summary>
+    public long BuildingsFetchMs { get; set; }
+    /// <summary>Drawing the buildings (part of <see cref="RenderMs"/>).</summary>
+    public long BuildingsMs { get; set; }
+    /// <summary>Buildings drawn (at least partly in the frame and large enough).</summary>
+    public int Buildings { get; set; }
+
+    public override string ToString() => $"tiles {TilesMs} ms ({TerrainTiles} terrain, {ImageryTiles} imagery), render {RenderMs} ms, peaks {PeaksMs} ms, encode {EncodeMs} ms (alongside)"
+        + (Buildings > 0 || BuildingsFetchMs > 0 ? $", buildings found in {BuildingsFetchMs} ms, {Buildings} drawn in {BuildingsMs} ms" : "");
 }
