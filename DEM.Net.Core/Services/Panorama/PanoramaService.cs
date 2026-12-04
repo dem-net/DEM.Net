@@ -23,7 +23,8 @@ namespace DEM.Net.Core.Panorama;
 public sealed class PanoramaTooLargeException(string message) : Exception(message);
 
 /// <summary>
-/// Renders panoramas from Mapterhorn terrain tiles, optionally coloured with imagery tiles. Decoded tiles are kept
+/// Renders panoramas from Mapterhorn terrain tiles, optionally coloured with imagery tiles, or from a bathymetry
+/// GeoTIFF (<see cref="PanoramaRequest.BathymetryDataSet"/>) read into tiles of the same kind. Decoded tiles are kept
 /// in the <see cref="TileMemoryCache"/>, so moving the view around the same area only renders.
 /// </summary>
 public sealed class PanoramaService(RasterService rasterService, ImageryService imageryService, ImageryCache imageryCache,
@@ -60,7 +61,9 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         var sw = Stopwatch.StartNew();
         var lod = new PanoramaLod(request);
 
-        var peaksTask = findPeaks != null
+        bool bathymetry = request.BathymetryDataSet != null;
+        // the summits and places are land names: not placed on a sea floor view
+        var peaksTask = findPeaks != null && !bathymetry
             ? Task.Run(() => findPeaks(cancellationToken), cancellationToken)
             : Task.FromResult<IReadOnlyList<PeakCandidate>>([]);
         var buildingsTask = findBuildings != null && request.Buildings
@@ -82,8 +85,20 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
 
         sw.Restart();
         var (u0, v0) = PanoramaRenderer.ToWorld(request.Latitude, request.Longitude);
-        float ground = terrain.TrySample(u0, v0, PanoramaLod.TerrainMaxZoom, out var s) ? Math.Max(0, s.Elevation) : 0;
-        float eye = ground + (float)request.ObserverHeight;
+        float ground, eye;
+        if (bathymetry)
+        {
+            // the tiles hold exaggerated heights; the observer height is not exaggerated
+            float zf = (float)request.VerticalExaggeration;
+            float sampled = terrain.TrySample(u0, v0, lod.MaxZoom, out var s) ? s.Elevation : 0;
+            ground = sampled / zf;
+            eye = sampled + (float)request.ObserverHeight;
+        }
+        else
+        {
+            ground = terrain.TrySample(u0, v0, lod.MaxZoom, out var s) ? Math.Max(0, s.Elevation) : 0;
+            eye = ground + (float)request.ObserverHeight;
+        }
 
         var buildings = await buildingsTask.ConfigureAwait(false);
         var renderer = new PanoramaRenderer(request, lod, terrain, imagery, eye);
@@ -106,9 +121,10 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
         timings.PeaksMs = sw.ElapsedMilliseconds;
         byte[] image = await encoding.ConfigureAwait(false);
 
-        _logger.LogInformation("Panorama {Width}x{Height} at {Lat:F5},{Lon:F5} az {Azimuth:F1} fov {Fov:F0} to {Distance:F0} km{Quality}: {Timings}",
+        _logger.LogInformation("Panorama {Width}x{Height} at {Lat:F5},{Lon:F5} az {Azimuth:F1} fov {Fov:F0} to {Distance:F0} km{Quality}{Source}: {Timings}",
             output.Projection.Width, output.Projection.Height, request.Latitude, request.Longitude, request.Azimuth, request.Fov,
-            request.MaxDistanceKm, request.Draft ? " (draft)" : request.HighQuality ? " (high quality)" : "", timings);
+            request.MaxDistanceKm, request.Draft ? " (draft)" : request.HighQuality ? " (high quality)" : "",
+            bathymetry ? $" ({request.BathymetryDataSet!.Name}, ×{request.VerticalExaggeration:0.#}, sea {request.SeaOpacity:0.##})" : "", timings);
 
         return new PanoramaResult
         {
@@ -116,7 +132,7 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
             ImageMimeType = "image/jpeg",
             Projection = output.Projection,
             GroundElevation = ground,
-            EyeElevation = eye,
+            EyeElevation = ground + (float)request.ObserverHeight,
             SkylineAngles = output.SkylineAngles,
             SkylineDistances = output.SkylineDistances,
             Peaks = placed,
@@ -139,18 +155,68 @@ public sealed class PanoramaService(RasterService rasterService, ImageryService 
     {
         var keys = PanoramaTileEnumerator.Tiles(request, lod.Distances, lod.TerrainZooms, PanoramaLod.TerrainTileSize);
         // the viewpoint's own elevation is read at the finest zoom
-        var (px, py) = PanoramaGeometry.ToGlobalPixel(request.Latitude, request.Longitude, PanoramaLod.TerrainMaxZoom, PanoramaLod.TerrainTileSize);
-        PanoramaTileEnumerator.Add(keys, PanoramaLod.TerrainMaxZoom, px, py, PanoramaLod.TerrainTileSize);
+        var (px, py) = PanoramaGeometry.ToGlobalPixel(request.Latitude, request.Longitude, lod.MaxZoom, PanoramaLod.TerrainTileSize);
+        PanoramaTileEnumerator.Add(keys, lod.MaxZoom, px, py, PanoramaLod.TerrainTileSize);
 
         if (keys.Count > MaxTerrainTiles)
             throw new PanoramaTooLargeException($"This view needs {keys.Count} terrain tiles (maximum {MaxTerrainTiles}): reduce the distance or the field of view.");
 
         // decoding and shading are CPU work: every core; only the downloads share MaxTerrainDownloads
         var tiles = new ConcurrentDictionary<TileKey, TerrainTile>();
+        if (request.BathymetryDataSet is { } dataSet)
+        {
+            string filePath = await GetBathymetryFileAsync(dataSet, cancellationToken).ConfigureAwait(false);
+            await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = cancellationToken },
+                (key, ct) =>
+                {
+                    tiles[key] = GetBathymetryTile(dataSet, filePath, key, request.VerticalExaggeration);
+                    return ValueTask.CompletedTask;
+                }).ConfigureAwait(false);
+            return new TerrainTileSet(tiles);
+        }
+
         using var downloads = new SemaphoreSlim(MaxTerrainDownloads);
         await Parallel.ForEachAsync(keys, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = cancellationToken },
             async (key, ct) => tiles[key] = await GetTerrainTileAsync(key, downloads, ct).ConfigureAwait(false)).ConfigureAwait(false);
         return new TerrainTileSet(tiles);
+    }
+
+    /// <summary>The dataset's single GeoTIFF, which must be on disk (a local file system dataset is not downloaded).</summary>
+    private async Task<string> GetBathymetryFileAsync(DEMDataSet dataSet, CancellationToken cancellationToken)
+    {
+        var reports = await rasterService.GenerateReportAsync(dataSet, null, cancellationToken).ConfigureAwait(false);
+        var file = reports.FirstOrDefault(r => r.IsExistingLocally)
+            ?? throw new FileNotFoundException($"The {dataSet.Name} file is not in {rasterService.GetLocalDEMPath(dataSet)}.");
+        return file.LocalName;
+    }
+
+    /// <summary>
+    /// A bathymetry tile, its heights multiplied by the exaggeration so that its shading matches the relief drawn. The
+    /// heights read from the file are cached apart: changing the exaggeration only shades again.
+    /// </summary>
+    private TerrainTile GetBathymetryTile(DEMDataSet dataSet, string filePath, TileKey key, double exaggeration)
+    {
+        string cacheKey = FormattableString.Invariant($"panorama-bathymetry:{dataSet.Name}:{exaggeration:0.###}:{key}");
+        if (cache.TryGetValue(cacheKey, out TerrainTile? cached) && cached != null)
+            return cached;
+
+        string heightsKey = $"panorama-bathymetry-heights:{dataSet.Name}:{key}";
+        if (!cache.TryGetValue(heightsKey, out float[]? raw) || raw == null)
+        {
+            raw = PanoramaBathymetry.ReadTile(filePath, dataSet.FileFormat, key, PanoramaLod.TerrainTileSize);
+            cache.Set(heightsKey, raw, raw.Length * sizeof(float), TileCacheDuration);
+        }
+
+        float[] heights = raw;
+        if (exaggeration != 1)
+        {
+            heights = new float[raw.Length];
+            float zf = (float)exaggeration;
+            for (int i = 0; i < raw.Length; i++) heights[i] = raw[i] * zf;
+        }
+        var tile = new TerrainTile(key, heights, PanoramaLod.TerrainTileSize);
+        cache.Set(cacheKey, tile, tile.SizeBytes, TileCacheDuration);
+        return tile;
     }
 
     private async Task<TerrainTile> GetTerrainTileAsync(TileKey key, SemaphoreSlim downloads, CancellationToken cancellationToken)

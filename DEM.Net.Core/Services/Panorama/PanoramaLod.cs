@@ -16,8 +16,18 @@ public sealed class PanoramaLod
     /// <summary>Finer zooms only matter within a few hundred meters, where the ground is mostly out of frame.</summary>
     public const int TerrainMaxZoom = 13;
 
+    /// <summary>
+    /// Bathymetry tiles (<see cref="PanoramaRequest.BathymetryDataSet"/>, same tile size). z7 is 611 m per pixel at the
+    /// equator, 430 m at 45°: about GEBCO's 15″ (464 m), a finer zoom would only interpolate.
+    /// </summary>
+    public const int BathymetryMinZoom = 5, BathymetryMaxZoom = 7;
+
     /// <summary>First sample, meters from the viewpoint.</summary>
     public const double StartDistance = 5;
+
+    /// <summary>Terrain zooms used by this view.</summary>
+    public int MinZoom { get; }
+    public int MaxZoom { get; }
 
     public double[] Distances { get; }
     public int[] TerrainZooms { get; }
@@ -36,6 +46,9 @@ public sealed class PanoramaLod
 
     public PanoramaLod(PanoramaRequest request)
     {
+        bool bathymetry = request.BathymetryDataSet != null;
+        MinZoom = bathymetry ? BathymetryMinZoom : TerrainMinZoom;
+        MaxZoom = bathymetry ? BathymetryMaxZoom : TerrainMaxZoom;
         int width = request.RenderWidth;
         DegreesPerPixel = request.Fov / width;
         double radPerPx = DegreesPerPixel * PanoramaGeometry.DegToRad;
@@ -86,8 +99,8 @@ public sealed class PanoramaLod
         }
     }
 
-    private static int TerrainZoom(double distance, double ratio, double lat)
-        => PanoramaGeometry.ZoomForPixelSize(Math.Max(4, distance * ratio), lat, TerrainTileSize, TerrainMinZoom, TerrainMaxZoom);
+    private int TerrainZoom(double distance, double ratio, double lat)
+        => PanoramaGeometry.ZoomForPixelSize(Math.Max(4, distance * ratio), lat, TerrainTileSize, MinZoom, MaxZoom);
 
     /// <summary>Terrain zoom at a distance (for points off the sampled rays, e.g. summits).</summary>
     public int TerrainZoomAt(double distance)

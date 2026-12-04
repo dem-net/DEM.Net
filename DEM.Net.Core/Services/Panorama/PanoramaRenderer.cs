@@ -46,6 +46,16 @@ public sealed partial class PanoramaRenderer
     private static readonly Rgb Haze = new(198, 211, 226);
     private static readonly Rgb Water = new(70, 104, 134);
 
+    // Sea floor view (bathymetry)
+    /// <summary>Colour of the sea the line of sight crosses.</summary>
+    private static readonly Rgb SeaWater = new(28, 84, 120);
+    /// <summary>The surface seen from below, before the water in front of it.</summary>
+    private static readonly Rgb SeaSurface = new(120, 176, 205);
+    /// <summary>Length of water that hides 63 % of the terrain colour at full sea opacity, meters (real, not exaggerated).</summary>
+    private const double SeaClarity = 30000;
+    /// <summary>Share of the sea opacity any terrain seen through water gets, however near: the surface crossed from above, or being in the water.</summary>
+    private const double SurfaceOpacity = 0.35;
+
     /// <summary>Distance at which haze covers 63 % of the terrain colour, meters.</summary>
     private const double HazeDistance = 55000;
     private const double MaxHaze = 0.88;
@@ -55,6 +65,13 @@ public sealed partial class PanoramaRenderer
     private readonly IPanoramaTerrain _terrain;
     private readonly ImageryTileSet? _imagery;
     private readonly float _eye;
+
+    /// <summary>Terrain from a bathymetry dataset: nothing is clamped at 0 m, sea floor colours, the sea plane.</summary>
+    private readonly bool _bathymetry;
+    private readonly double _exaggeration;
+    private readonly double _sea;
+    /// <summary>Curvature drop per squared meter: drop(d) = _dropPerM2 · d².</summary>
+    private readonly double _dropPerM2;
 
     private readonly int _width;
     private readonly double _degPerPx;
@@ -70,6 +87,10 @@ public sealed partial class PanoramaRenderer
         _terrain = terrain;
         _imagery = imagery;
         _eye = eyeElevation;
+        _bathymetry = request.BathymetryDataSet != null;
+        _exaggeration = _bathymetry ? request.VerticalExaggeration : 1;
+        _sea = _bathymetry ? request.SeaOpacity : 0;
+        _dropPerM2 = PanoramaGeometry.CurvatureDrop(1, request.Refraction);
 
         _width = request.RenderWidth;
         _degPerPx = lod.DegreesPerPixel;
@@ -232,6 +253,7 @@ public sealed partial class PanoramaRenderer
             buildingsWatch.Stop();
         }
         PaintSky(projection, pixels, depth);
+        if (_sea > 0 && _eye < 0) PaintSurfaceFromBelow(projection, pixels, depth);
         DrawRidgeLines(height, pixels, depth);
 
         return new Output
@@ -273,17 +295,17 @@ public sealed partial class PanoramaRenderer
                 continue;
 
             double d = distances[i];
-            double h = Math.Max(0, s.Elevation);
+            double h = _bathymetry ? s.Elevation : Math.Max(0, s.Elevation);
             double t = (h - _drop[i] - _eye) / d;
 
             if (t > maxT)
             {
                 if (y >= 0 && rowTan[y] <= t)
                 {
-                    Rgb color = Colorize(s, u, v, d, i);
+                    Rgb color = Colorize(s, u, v, d, i, t);
                     if (hasPrev && !prevColorKnown)
                     {
-                        prevColor = Colorize(prevSample, prevU, prevV, prevD, prevIndex);
+                        prevColor = Colorize(prevSample, prevU, prevV, prevD, prevIndex, prevT);
                         prevColorKnown = true;
                     }
 
@@ -361,7 +383,7 @@ public sealed partial class PanoramaRenderer
             for (int i = 0; i < n; i += 2)
             {
                 if (!_terrain.TrySample(us[i], vs[i], _lod.TerrainZooms[i], ref hint, out var s)) continue;
-                double t = (Math.Max(0, s.Elevation) - _drop[i] - _eye) / distances[i];
+                double t = ((_bathymetry ? s.Elevation : Math.Max(0, s.Elevation)) - _drop[i] - _eye) / distances[i];
                 if (t > maxT) maxT = t;
                 if (distances[i] <= ForegroundDistance) foregroundT = maxT;
             }
@@ -409,9 +431,16 @@ public sealed partial class PanoramaRenderer
         return (top, height);
     }
 
-    private Rgb Colorize(in TerrainSample s, double u, double v, double d, int i)
+    /// <param name="t">Slope of the line of sight to the sample: (h - drop - eye) / d</param>
+    private Rgb Colorize(in TerrainSample s, double u, double v, double d, int i, double t)
     {
         Rgb color;
+        if (_bathymetry)
+        {
+            float elevation = (float)(s.Elevation / _exaggeration);
+            color = (elevation < 0 ? SeaFloor(elevation) : Palette(elevation, s.Slope)).Scale(0.32 + 0.85 * s.Shade);
+            return ThroughSea(color, d, t);
+        }
         if (s.Elevation <= 0.5f)
         {
             color = Water;
@@ -426,6 +455,52 @@ public sealed partial class PanoramaRenderer
         }
 
         return WithHaze(color, d);
+    }
+
+    /// <summary>
+    /// Sea floor view: haze along the part of the line of sight in the air, sea colour along the part under water (and
+    /// the surface itself, crossed from above). Without a sea, the haze along the whole of it.
+    /// </summary>
+    private Rgb ThroughSea(Rgb color, double distance, double t)
+    {
+        double water = _sea > 0 ? WaterPath(t, distance) : 0;
+        color = WithHaze(color, distance - water);
+        if (water <= 0) return color;
+        // the surface crossed from above, or being in the water: a share of the opacity even for near terrain
+        double alpha = 1 - (1 - _sea * (1 - Math.Exp(-water / SeaClarity))) * (1 - _sea * SurfaceOpacity);
+        return Rgb.Lerp(color, SeaWater, alpha);
+    }
+
+    /// <summary>
+    /// Length of the line of sight below the sea surface, from the eye to <paramref name="distance"/>, meters. The ray is
+    /// z(x) = eye + t·x and the surface is at -drop(x) in the renderer's frame (the same curvature and refraction as the
+    /// terrain): the ray is under water where a·x² + t·x + eye &lt; 0, a being the drop per squared meter (at x =
+    /// distance that is the terrain's own elevation).
+    /// </summary>
+    internal double WaterPath(double t, double distance)
+    {
+        double a = Math.Max(_dropPerM2, 1e-15), eye = _eye;
+        double disc = t * t - 4 * a * eye;
+        if (disc <= 0) return 0;
+        // numerically stable roots
+        double q = -0.5 * (t + (t >= 0 ? 1 : -1) * Math.Sqrt(disc));
+        double r1 = q / a, r2 = q != 0 ? eye / q : r1;
+        if (r1 > r2) (r1, r2) = (r2, r1);
+        return Math.Max(0, Math.Min(distance, r2) - Math.Max(0, r1));
+    }
+
+    /// <summary>Sea floor colours by depth: shelf, slope, abyssal plain, trench (meters, negative).</summary>
+    internal static Rgb SeaFloor(float elevation)
+    {
+        var shelf = new Rgb(150, 178, 160);
+        var slope = new Rgb(104, 138, 150);
+        var abyss = new Rgb(70, 100, 130);
+        var trench = new Rgb(44, 64, 100);
+        double depth = -elevation;
+        return depth < 200 ? Rgb.Lerp(shelf, slope, depth / 200d * 0.3)
+            : depth < 3000 ? Rgb.Lerp(Rgb.Lerp(shelf, slope, 0.3), slope, (depth - 200) / 2800d)
+            : depth < 6000 ? Rgb.Lerp(slope, abyss, (depth - 3000) / 3000d)
+            : Rgb.Lerp(abyss, trench, Math.Min(1, (depth - 6000) / 4000d));
     }
 
     /// <summary>Aerial perspective: farther surfaces fade into the haze colour.</summary>
@@ -467,6 +542,32 @@ public sealed partial class PanoramaRenderer
                 pixels[p * 3] = sky.R;
                 pixels[p * 3 + 1] = sky.G;
                 pixels[p * 3 + 2] = sky.B;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The eye under the sea: every ray that reaches no terrain leaves the water through the surface, seen as a
+    /// translucent ceiling over the sky, with the water in front of it.
+    /// </summary>
+    private void PaintSurfaceFromBelow(PanoramaProjection projection, byte[] pixels, float[] depth)
+    {
+        int width = projection.Width;
+        for (int y = 0; y < projection.Height; y++)
+        {
+            double t = Math.Tan(projection.AngleAt(y + 0.5) * PanoramaGeometry.DegToRad);
+            double water = WaterPath(t, double.MaxValue);
+            double alpha = _sea * (1 - Math.Exp(-water / SeaClarity));
+            int row = y * width;
+            for (int x = 0; x < width; x++)
+            {
+                int p = row + x;
+                if (!float.IsPositiveInfinity(depth[p])) continue;
+                var sky = new Rgb(pixels[p * 3], pixels[p * 3 + 1], pixels[p * 3 + 2]);
+                var c = Rgb.Lerp(Rgb.Lerp(sky, SeaSurface, _sea), SeaWater, alpha);
+                pixels[p * 3] = c.R;
+                pixels[p * 3 + 1] = c.G;
+                pixels[p * 3 + 2] = c.B;
             }
         }
     }
