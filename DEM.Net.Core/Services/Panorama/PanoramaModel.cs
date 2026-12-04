@@ -88,6 +88,25 @@ public sealed class PanoramaRequest
     /// <summary>Distance within which buildings are drawn, meters.</summary>
     public double BuildingsMaxDistance => Math.Min(BuildingsMaxDistanceKm, MaxDistanceKm) * 1000d;
 
+    public const double MaxVerticalExaggeration = 20;
+
+    /// <summary>
+    /// Null: Mapterhorn terrain, the sea drawn flat at 0 m. A single GeoTIFF dataset with bathymetry
+    /// (<see cref="DEMDataSet.GEBCO_2026"/>): its terrain, sea floor included; <see cref="ObserverHeight"/> is then
+    /// above the sea floor. No imagery nor buildings, and the summits and places are not placed.
+    /// </summary>
+    public DEMDataSet? BathymetryDataSet { get; init; }
+
+    /// <summary>Elevations are multiplied by this (from 0 m: the sea level stays), with <see cref="BathymetryDataSet"/> only.</summary>
+    public double VerticalExaggeration { get; init; } = 1;
+
+    /// <summary>
+    /// With <see cref="BathymetryDataSet"/>: opacity of the sea, 0 (none: the sea floor seen through air) to 1. Terrain
+    /// below 0 m is tinted by the length of water the line of sight crosses; from under the surface, the surface replaces
+    /// the sky.
+    /// </summary>
+    public double SeaOpacity { get; init; }
+
     /// <summary>Returns an error message, or null when the request is valid.</summary>
     public string? Validate()
     {
@@ -104,6 +123,19 @@ public sealed class PanoramaRequest
         if (!(RidgeLineSensitivity >= 0 && RidgeLineSensitivity <= 1)) return "Ridge line sensitivity must be between 0 and 1.";
         if (!(BuildingsMaxDistanceKm >= BuildingsDistanceMinKm && BuildingsMaxDistanceKm <= BuildingsDistanceMaxKm))
             return $"Buildings distance must be between {BuildingsDistanceMinKm} and {BuildingsDistanceMaxKm} km.";
+        if (!(VerticalExaggeration >= 1 && VerticalExaggeration <= MaxVerticalExaggeration))
+            return $"Vertical exaggeration must be between 1 and {MaxVerticalExaggeration}.";
+        if (!(SeaOpacity >= 0 && SeaOpacity <= 1)) return "Sea opacity must be between 0 and 1.";
+        if (BathymetryDataSet == null)
+        {
+            if (VerticalExaggeration != 1) return "Vertical exaggeration needs a dataset with bathymetry.";
+        }
+        else
+        {
+            if (BathymetryDataSet.FileFormat.Type != DEMFileType.GEOTIFF) return "The bathymetry dataset must be a GeoTIFF.";
+            if (Imagery != null) return "Imagery is not available with bathymetry.";
+            if (Buildings) return "Buildings are not available with bathymetry.";
+        }
         return null;
     }
 
